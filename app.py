@@ -1,0 +1,531 @@
+import os
+import glob
+import hmac
+import datetime
+import streamlit as st
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+from step2_backtest import SYMBOL_SPECS, DATA_ROOT, get_exact_roll_date_map
+from convert_zhongjin import scan_and_convert_all
+from update_latest import update_all
+
+st.set_page_config(
+    page_title="商品期货跨期升贴水回测系统 | Nordic Capital Notes",
+    page_icon="📈",
+    layout="wide"
+)
+
+
+# ================= 账号密码鉴权拦截模块 =================
+def get_valid_users():
+    """优先从 Streamlit Secrets 读取账号字典，未配置时使用本地默认账号"""
+    try:
+        if "users" in st.secrets:
+            return dict(st.secrets["users"])
+    except Exception:
+        pass
+    return {
+        "admin": "ncn2026!",
+        "vip": "qihuo888"
+    }
+
+
+def check_authentication():
+    """渲染登录门禁页；验证通过返回 True，否则阻断后续页面渲染"""
+    if st.session_state.get("authenticated", False):
+        return True
+
+    st.markdown("<br>", unsafe_allow_html=True)
+    _, center_col, _ = st.columns([1, 1.3, 1])
+
+    with center_col:
+        st.markdown("## 🔐 商品期货跨期升贴水策略回测系统")
+        st.caption("内部投研与客户专用工作台 · 请输入授权账号与密码访问")
+
+        with st.form("login_form", clear_on_submit=False):
+            username = st.text_input("用户名", placeholder="请输入授权用户名").strip()
+            password = st.text_input("密码", type="password", placeholder="请输入访问密码")
+            submitted = st.form_submit_button("登 录 系 统", width="stretch", type="primary")
+
+            if submitted:
+                users_db = get_valid_users()
+                if username in users_db and hmac.compare_digest(str(password), str(users_db[username])):
+                    st.session_state["authenticated"] = True
+                    st.session_state["current_user"] = username
+                    st.rerun()
+                else:
+                    st.error("❌ 用户名或密码错误，请核对后重试（如需开通访问权限请联系作者）。")
+
+        st.divider()
+        st.info(
+            "🌐 **Patreon 会员频道**：[Nordic Capital Notes | 北欧资产配置笔记](https://www.patreon.com/NordicCapitalNotes)\n\n"
+            "💬 **微信公众号**：**偶然成章**（打开微信搜索关注）"
+        )
+
+    return False
+
+
+if not check_authentication():
+    st.stop()
+
+
+# ================= 顶部标题与频道署名 =================
+st.title("📈 商品期货跨期升贴水（期限结构）策略回测工作台")
+st.markdown(
+    "🔗 **Patreon 会员频道**：[Nordic Capital Notes | 北欧资产配置笔记](https://www.patreon.com/NordicCapitalNotes) "
+    "&nbsp;&nbsp;|&nbsp;&nbsp; 📱 **微信公众号**：**偶然成章**（微信搜索公众号名称即可关注）"
+)
+
+# ================= 扫描本地可用品种 =================
+local_files = sorted(glob.glob(os.path.join(DATA_ROOT, "futures_data_*", "*_ALL_HISTORY.csv")))
+available_codes = [os.path.basename(fp).replace("_ALL_HISTORY.csv", "").upper() for fp in local_files]
+
+if not available_codes:
+    st.error("未在 ./data/ 目录下检测到任何历史数据文件！")
+    st.stop()
+
+code_labels = {c: SYMBOL_SPECS.get(c, (c, 10, 5000))[0] for c in available_codes}
+
+# ================= 侧边栏：全局共享策略与资金参数 =================
+with st.sidebar:
+    user_col1, user_col2 = st.columns([2, 1])
+    user_col1.markdown(f"👤 当前用户：**`{st.session_state.get('current_user', 'VIP')}`**")
+    if user_col2.button("退出", width="stretch"):
+        st.session_state["authenticated"] = False
+        st.session_state.pop("current_user", None)
+        st.rerun()
+
+    st.divider()
+    st.header("⚙️ 全局策略参数（单品种 & 汇总共用）")
+
+    strategy_dir = st.radio(
+        "1. 交易方向模式（多 / 空）",
+        options=["discount_long", "premium_short"],
+        format_func=lambda x: "贴水做多 (远月低于近月买入)" if x == "discount_long" else "升水做空 (远月高于近月卖出)"
+    )
+
+    threshold_pct = st.slider("2. 开仓年化升贴水阈值 (%)", min_value=2.0, max_value=40.0, value=10.0, step=1.0) / 100.0
+    close_pct = st.slider("3. 平仓年化升贴水阈值 (%)", min_value=-5.0, max_value=5.0, value=0.0, step=0.5) / 100.0
+    roll_days = st.number_input("4. 交割前1月倒数第几个交易日挪仓", min_value=1, max_value=15, value=5)
+
+    st.divider()
+    st.subheader("💰 资金与杠杆参数")
+    margin_rate = st.slider("5. 保证金比例 (%)", min_value=5, max_value=30, value=15) / 100.0
+    lots = st.number_input("每次交易手数（单品种绝对盈亏用）", min_value=1, value=1)
+
+    # ================= 数据更新与同步控制区 =================
+    st.divider()
+    st.subheader("📡 行情数据增量更新")
+    if st.button("🔄 一键刷新全市场所有品种数据", width="stretch"):
+        progress_bar = st.progress(0, text="正在准备全市场品种队列...")
+
+        def on_batch_progress(done, total, sym, cn_name):
+            pct = int(done / total * 100) if total > 0 else 0
+            if done < total:
+                progress_bar.progress(pct, text=f"进度: {done}/{total} | 正在刷新 {sym} ({cn_name})...")
+            else:
+                progress_bar.progress(100, text=f"✅ 全部完成: {total}/{total} 个品种已更新！")
+
+        update_all(None, progress_callback=on_batch_progress)
+        st.cache_data.clear()
+        st.success("全市场最新数据刷新完成！")
+        st.rerun()
+
+    if os.path.exists("./zhongjin"):
+        if st.button("📂 扫描并转换 zhongjin/ 新导出文件", width="stretch"):
+            with st.spinner("正在扫描转换本地中金导出文件..."):
+                scan_and_convert_all(force_rebuild=False)
+                st.cache_data.clear()
+            st.success("扫描转换完成！")
+            st.rerun()
+
+    # ================= 侧边栏底部频道推广卡片 =================
+    st.divider()
+    st.info(
+        "**关于作者与更多投研笔记**\n\n"
+        "🌐 **Patreon 频道**：\n"
+        "[Nordic Capital Notes | 北欧资产配置笔记](https://www.patreon.com/NordicCapitalNotes)\n\n"
+        "💬 **微信公众号**：\n"
+        "**偶然成章**\n"
+        "（打开微信搜索关注，获取全球资产配置与量化策略观察）"
+    )
+
+
+@st.cache_data
+def load_symbol_data(code, file_mtime):
+    """绑定文件修改时间 file_mtime，并过滤收盘价 <= 0 的异常脏数据行"""
+    fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
+    df = pd.read_csv(fp)
+    df["date"] = pd.to_datetime(df["date"])
+    df["expiry_date"] = pd.to_datetime(df["expiry_date"])
+    df["hold"] = pd.to_numeric(df["hold"], errors="coerce").fillna(0)
+    df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0)
+    df["close"] = pd.to_numeric(df["close"], errors="coerce").fillna(0)
+    df = df[df["close"] > 0].copy()
+    return df
+
+
+def run_web_backtest(df, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold):
+    use_hold = (df["hold"] > 0).any()
+    rank_col = "hold" if use_hold else "volume"
+    min_near_val = 500 if use_hold else max(500, int(min_dom_hold * 0.1))
+
+    trading_days = sorted(df["date"].unique())
+    if not trading_days:
+        return pd.DataFrame(), pd.DataFrame(), use_hold
+
+    roll_date_map = get_exact_roll_date_map(df, trading_days, roll_days)
+    df = df.copy()
+    df["roll_date"] = df["contract"].map(roll_date_map)
+    grouped_by_date = dict(tuple(df.groupby("date")))
+
+    dir_sign = -1 if strategy_dir == "premium_short" else 1
+    dir_label = "做空" if dir_sign == -1 else "做多"
+
+    pos_contract, entry_price, entry_date, entry_spread_ann = None, 0.0, None, 0.0
+    cum_pnl, cum_nominal_ret, cum_margin_ret = 0.0, 0.0, 0.0
+    trades, daily_records = [], []
+
+    for current_date in trading_days:
+        day_df = grouped_by_date[current_date]
+        date_str = current_date.strftime("%Y-%m-%d")
+
+        active_for_near = day_df[
+            (day_df["expiry_date"] > current_date) & (day_df["volume"] > 0) & (day_df["close"] > 0) & (day_df[rank_col] >= min_near_val)
+        ].sort_values("expiry_date")
+
+        tradable_df = day_df[
+            (day_df["roll_date"] >= current_date) & (day_df["volume"] > 0) & (day_df["close"] > 0) & (day_df[rank_col] >= min_dom_hold)
+        ].sort_values(rank_col, ascending=False)
+
+        if active_for_near.empty or tradable_df.empty:
+            daily_records.append({
+                "date": current_date,
+                "cum_pnl": cum_pnl,
+                "cum_nominal_ret": cum_nominal_ret * 100,
+                "cum_margin_ret": cum_margin_ret * 100,
+                "position": pos_contract or "空仓"
+            })
+            continue
+
+        near_row, dom_row = active_for_near.iloc[0], tradable_df.iloc[0]
+        near_contract, near_price, near_days = near_row["contract"], float(near_row["close"]), int(near_row["days_to_expiry"])
+        dom_contract, dom_price, dom_days = dom_row["contract"], float(dom_row["close"]), int(dom_row["days_to_expiry"])
+
+        if dom_contract == near_contract or (dom_days - near_days) <= 0 or near_price <= 0 or dom_price <= 0:
+            spread_ann = 0.0
+        else:
+            spread_ann = ((dom_price - near_price) / near_price) * (365.0 / (dom_days - near_days))
+
+        def close_pos(c_code, exit_p, reason):
+            nonlocal cum_pnl, cum_nominal_ret, cum_margin_ret, pos_contract
+            if entry_price <= 0 or exit_p <= 0:
+                pos_contract = None
+                return
+            pnl = (exit_p - entry_price) * multiplier * lots * dir_sign
+            notional = entry_price * multiplier * lots
+            nom_r = (pnl / notional) if notional > 0 else 0.0
+            mar_r = (pnl / (notional * margin_rate)) if (notional * margin_rate) > 0 else 0.0
+            cum_pnl += pnl
+            cum_nominal_ret += nom_r
+            cum_margin_ret += mar_r
+            trades.append({
+                "开仓日期": entry_date.strftime("%Y-%m-%d"),
+                "平仓日期": date_str,
+                "交易合约": c_code,
+                "方向": dir_label,
+                "开仓价": round(entry_price, 2),
+                "平仓价": round(exit_p, 2),
+                "开仓年化升贴水(%)": round(entry_spread_ann * 100, 2),
+                "平仓年化升贴水(%)": round(spread_ann * 100, 2),
+                "平仓原因": reason,
+                "单笔盈亏(元)": round(pnl, 2),
+                "总市值收益率(%)": round(nom_r * 100, 2),
+                "保证金收益率(%)": round(mar_r * 100, 2),
+                "累计盈亏(元)": round(cum_pnl, 2)
+            })
+            pos_contract = None
+
+        is_open = (spread_ann <= -threshold_pct) if strategy_dir == "discount_long" else (spread_ann >= threshold_pct)
+        is_close = (spread_ann >= close_pct) if strategy_dir == "discount_long" else (spread_ann <= close_pct)
+
+        if pos_contract is not None:
+            pos_rows = day_df[day_df["contract"] == pos_contract]
+            if not pos_rows.empty:
+                curr_p = float(pos_rows.iloc[0]["close"])
+                curr_roll = pos_rows.iloc[0]["roll_date"]
+                if is_close:
+                    close_pos(pos_contract, curr_p, f"升贴水回归({spread_ann*100:.2f}%)平仓")
+                elif current_date >= curr_roll:
+                    old_c = pos_contract
+                    close_pos(old_c, curr_p, f"交割前1月倒数第{roll_days}日挪仓(至{dom_contract})")
+                    if dom_contract != old_c and dom_price > 0:
+                        pos_contract = dom_contract
+                        entry_price = dom_price
+                        entry_date = current_date
+                        entry_spread_ann = spread_ann
+
+        if pos_contract is None and is_open and dom_price > 0:
+            pos_contract = dom_contract
+            entry_price = dom_price
+            entry_date = current_date
+            entry_spread_ann = spread_ann
+
+        f_pnl, f_nom, f_mar = 0.0, 0.0, 0.0
+        if pos_contract is not None and entry_price > 0:
+            pos_rows = day_df[day_df["contract"] == pos_contract]
+            if not pos_rows.empty:
+                cp = float(pos_rows.iloc[0]["close"])
+                if cp > 0:
+                    f_pnl = (cp - entry_price) * multiplier * lots * dir_sign
+                    notional = entry_price * multiplier * lots
+                    f_nom = (f_pnl / notional) if notional > 0 else 0.0
+                    f_mar = (f_pnl / (notional * margin_rate)) if (notional * margin_rate) > 0 else 0.0
+
+        daily_records.append({
+            "date": current_date,
+            "cum_pnl": cum_pnl + f_pnl,
+            "cum_nominal_ret": (cum_nominal_ret + f_nom) * 100,
+            "cum_margin_ret": (cum_margin_ret + f_mar) * 100,
+            "position": pos_contract or "空仓"
+        })
+
+    return pd.DataFrame(trades), pd.DataFrame(daily_records), use_hold
+
+
+# ================= 双标签页主界面 =================
+tab_single, tab_multi = st.tabs(["📊 单品种深度回测", "🌐 全市场多品种汇总对比（同图无杠杆累计收益率）"])
+
+# -------------------------------------------------------------------------
+# TAB 1: 单品种深度回测
+# -------------------------------------------------------------------------
+with tab_single:
+    sel_col1, sel_col2, sel_col3, sel_col4 = st.columns([2, 1, 1, 1])
+    with sel_col1:
+        selected_code = st.selectbox(
+            "选择回测品种",
+            options=available_codes,
+            format_func=lambda x: f"{x} - {code_labels[x]}"
+        )
+    default_name, default_mult, default_hold = SYMBOL_SPECS.get(selected_code, (selected_code, 10, 5000))
+
+    with sel_col2:
+        multiplier = st.number_input("每手合约乘数", min_value=1, value=int(default_mult))
+    with sel_col3:
+        min_dom_hold = st.number_input("主力活跃门槛 (手)", min_value=100, value=int(default_hold), step=500)
+    with sel_col4:
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button(f"⚡ 刷新 {selected_code} 数据", width="stretch"):
+            with st.spinner(f"正在拉取 {selected_code} 最新行情..."):
+                update_all([selected_code])
+                st.cache_data.clear()
+            st.rerun()
+
+    target_fp = os.path.join(DATA_ROOT, f"futures_data_{selected_code}", f"{selected_code}_ALL_HISTORY.csv")
+    file_mtime = os.path.getmtime(target_fp) if os.path.exists(target_fp) else 0
+    raw_df = load_symbol_data(selected_code, file_mtime)
+
+    min_d, max_d = raw_df["date"].min().date(), raw_df["date"].max().date()
+    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约）")
+
+    col_d1, col_d2 = st.columns(2)
+    start_d = col_d1.date_input("单品种回测起始日期", value=min_d, min_value=min_d, max_value=max_d, key="single_start")
+    end_d = col_d2.date_input("单品种回测结束日期", value=max_d, min_value=min_d, max_value=max_d, key="single_end")
+
+    filtered_df = raw_df[(raw_df["date"].dt.date >= start_d) & (raw_df["date"].dt.date <= end_d)].copy()
+    trades_df, daily_df, use_hold = run_web_backtest(
+        filtered_df, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold
+    )
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    win_rate = (trades_df["单笔盈亏(元)"] > 0).mean() * 100 if not trades_df.empty else 0.0
+    hold_ratio = (daily_df["position"] != "空仓").mean() * 100 if not daily_df.empty else 0.0
+
+    m1.metric("累计净盈亏 (元)", f"{daily_df['cum_pnl'].iloc[-1]:,.0f}" if not daily_df.empty else "0")
+    m2.metric("总市值累计收益率", f"{daily_df['cum_nominal_ret'].iloc[-1]:.2f}%" if not daily_df.empty else "0%")
+    m3.metric(f"保证金累计收益率 ({margin_rate*100:.0f}%)", f"{daily_df['cum_margin_ret'].iloc[-1]:.2f}%" if not daily_df.empty else "0%")
+    m4.metric("交易笔数 / 胜率", f"{len(trades_df)} 笔 / {win_rate:.1f}%")
+    m5.metric("主力识别模式 / 持仓占比", f"{'持仓量' if use_hold else '成交量'} / {hold_ratio:.1f}%")
+
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+        subplot_titles=(f"{default_name} 累计净盈亏 ({lots}手/元)", "累计收益率曲线 (%)")
+    )
+    fig.add_trace(go.Scatter(x=daily_df["date"], y=daily_df["cum_pnl"], name="累计净盈亏(元)", line=dict(color="#1f77b4", width=2), fill="tozeroy"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=daily_df["date"], y=daily_df["cum_nominal_ret"], name="无杠杆总市值收益率(%)", line=dict(color="#2ca02c", width=2)), row=2, col=1)
+    fig.add_trace(go.Scatter(x=daily_df["date"], y=daily_df["cum_margin_ret"], name="保证金收益率(%)", line=dict(color="#ff7f0e", width=2)), row=2, col=1)
+    fig.update_layout(height=620, hovermode="x unified", margin=dict(l=20, r=20, t=40, b=20))
+    st.plotly_chart(fig, width="stretch")
+
+    st.subheader("📋 逐笔历史交易明细")
+    if not trades_df.empty:
+        csv_bytes = trades_df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
+        st.download_button(
+            label="⬇️ 下载完整交易明细 CSV",
+            data=csv_bytes,
+            file_name=f"trades_{selected_code}_{int(threshold_pct*100)}pct.csv",
+            mime="text/csv"
+        )
+        st.dataframe(trades_df, width="stretch")
+    else:
+        st.info("当前参数组合下未触发任何交易，可尝试调低左侧「开仓年化升贴水阈值」。")
+
+# -------------------------------------------------------------------------
+# TAB 2: 全市场多品种汇总对比（同图无杠杆累计总市值收益率）
+# -------------------------------------------------------------------------
+with tab_multi:
+    st.markdown(
+        "💡 **统一起跑线规则**：所有品种均从您设定的「汇总起始时间」当天**从 `0.00%` 重新开始累积无杠杆总市值收益率**（起始时间之前的历史收益不计入）；"
+        "若某品种在起始时间之后才上市（如红枣 2019 年上市），则从其上市首个交易日起以 `0.00%` 起步参与横向对比。"
+    )
+
+    mc1, mc2, mc3 = st.columns([1.2, 1.2, 1.6])
+    with mc1:
+        multi_start_d = st.date_input(
+            "📅 汇总图表起始时间",
+            value=datetime.date(2015, 1, 1),
+            min_value=datetime.date(1994, 1, 1),
+            max_value=datetime.date.today(),
+            key="multi_start"
+        )
+    with mc2:
+        multi_end_d = st.date_input(
+            "📅 汇总图表结束时间",
+            value=datetime.date.today(),
+            min_value=datetime.date(1994, 1, 1),
+            max_value=datetime.date.today(),
+            key="multi_end"
+        )
+    with mc3:
+        select_all_toggle = st.checkbox("✅ 全选所有已入库品种", value=True)
+        if select_all_toggle:
+            chosen_multi_codes = available_codes
+            st.caption(f"已自动纳入全部 **{len(chosen_multi_codes)}** 个商品品种（取消勾选可自定义挑选特定品种）")
+        else:
+            chosen_multi_codes = st.multiselect(
+                "自定义选择要对比的品种",
+                options=available_codes,
+                default=available_codes[:10],
+                format_func=lambda x: f"{x} - {code_labels[x]}"
+            )
+
+    if not chosen_multi_codes:
+        st.warning("请至少选择一个商品品种进行汇总对比。")
+    else:
+        fig_multi = go.Figure()
+        summary_rows = []
+        equal_weight_series_list = []
+
+        prog = st.progress(0, text="正在计算全品种统一区间无杠杆累计收益率...")
+        total_m = len(chosen_multi_codes)
+
+        for idx, code in enumerate(chosen_multi_codes):
+            fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
+            if not os.path.exists(fp):
+                continue
+
+            df_c = load_symbol_data(code, os.path.getmtime(fp))
+            sub_df = df_c[(df_c["date"].dt.date >= multi_start_d) & (df_c["date"].dt.date <= multi_end_d)].copy()
+
+            if sub_df.empty:
+                prog.progress(int((idx + 1) / total_m * 100), text=f"计算中 ({idx+1}/{total_m})...")
+                continue
+
+            cname, mult_c, hold_c = SYMBOL_SPECS.get(code, (code, 10, 5000))
+            t_df, d_df, u_hold = run_web_backtest(
+                sub_df, strategy_dir, threshold_pct, close_pct, roll_days, mult_c, margin_rate, 1, hold_c
+            )
+
+            if d_df.empty:
+                continue
+
+            fig_multi.add_trace(go.Scatter(
+                x=d_df["date"],
+                y=d_df["cum_nominal_ret"],
+                mode="lines",
+                name=f"{cname}",
+                line=dict(width=1.4),
+                opacity=0.82
+            ))
+
+            s_ret = d_df.set_index("date")["cum_nominal_ret"].rename(code)
+            equal_weight_series_list.append(s_ret)
+
+            final_nom_ret = float(d_df["cum_nominal_ret"].iloc[-1])
+            final_mar_ret = float(d_df["cum_margin_ret"].iloc[-1])
+            w_rate = (t_df["单笔盈亏(元)"] > 0).mean() * 100 if not t_df.empty else 0.0
+            h_ratio = (d_df["position"] != "空仓").mean() * 100
+
+            summary_rows.append({
+                "品种代码": code,
+                "品种名称": cname,
+                "区间起始日": d_df["date"].min().strftime("%Y-%m-%d"),
+                "区间结束日": d_df["date"].max().strftime("%Y-%m-%d"),
+                "无杠杆累计总市值收益率(%)": round(final_nom_ret, 2),
+                f"保证金累计收益率({margin_rate*100:.0f}%)": round(final_mar_ret, 2),
+                "交易笔数": len(t_df),
+                "胜率(%)": round(w_rate, 1),
+                "资金占用率(%)": round(h_ratio, 1),
+                "主力判定": "持仓量" if u_hold else "成交量"
+            })
+
+            prog.progress(int((idx + 1) / total_m * 100), text=f"已完成 {idx+1}/{total_m} 个品种...")
+
+        prog.empty()
+
+        if equal_weight_series_list:
+            combined_df = pd.concat(equal_weight_series_list, axis=1).ffill().fillna(0.0)
+            eq_avg_series = combined_df.mean(axis=1)
+            fig_multi.add_trace(go.Scatter(
+                x=eq_avg_series.index,
+                y=eq_avg_series.values,
+                mode="lines",
+                name="★ 全品种等权平均累计收益率 (%)",
+                line=dict(color="#111111", width=3.5)
+            ))
+
+        fig_multi.add_hline(y=0, line_dash="dash", line_color="gray", line_width=1)
+        dir_txt = "贴水做多" if strategy_dir == "discount_long" else "升水做空"
+        fig_multi.update_layout(
+            title=f"全市场 {len(summary_rows)} 个品种无杠杆累计总市值收益率对比 ({multi_start_d} 至 {multi_end_d} | {dir_txt} | 开仓阈值 {threshold_pct*100:.0f}% | 平仓 {close_pct*100:.1f}% | 挪仓倒数第{roll_days}日)",
+            xaxis_title="交易日期",
+            yaxis_title="无杠杆累计总市值收益率 (%)",
+            height=680,
+            hovermode="x",
+            legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.01),
+            margin=dict(l=20, r=180, t=50, b=20)
+        )
+        st.plotly_chart(fig_multi, width="stretch")
+
+        if summary_rows:
+            summary_df = pd.DataFrame(summary_rows).sort_values("无杠杆累计总市值收益率(%)", ascending=False).reset_index(drop=True)
+            summary_df.index += 1
+
+            st.subheader("🏆 全品种区间无杠杆收益率横向排行榜")
+            s1, s2, s3, s4 = st.columns(4)
+            s1.metric("参与统计品种数", f"{len(summary_df)} 个")
+            s2.metric("全品种平均累计收益率", f"{summary_df['无杠杆累计总市值收益率(%)'].mean():.2f}%")
+            s3.metric("全品种中位数累计收益率", f"{summary_df['无杠杆累计总市值收益率(%)'].median():.2f}%")
+            pos_ratio = (summary_df["无杠杆累计总市值收益率(%)"] > 0).mean() * 100
+            s4.metric("区间正收益品种占比", f"{pos_ratio:.1f}%")
+
+            csv_multi_bytes = summary_df.to_csv(index=True, index_label="排名", encoding="utf-8-sig").encode("utf-8-sig")
+            st.download_button(
+                label="⬇️ 导出全品种汇总对比排行榜 CSV",
+                data=csv_multi_bytes,
+                file_name=f"all_symbols_summary_{multi_start_d}_to_{multi_end_d}.csv",
+                mime="text/csv"
+            )
+            st.dataframe(summary_df, width="stretch")
+
+# ================= 页面底部页脚 =================
+st.divider()
+st.markdown(
+    "<div style='text-align: center; color: #666; font-size: 0.9em;'>"
+    "策略研究与数据工具由 <a href='https://www.patreon.com/NordicCapitalNotes' target='_blank'>Nordic Capital Notes | 北欧资产配置笔记</a> 提供支持 "
+    "｜ 微信公众号：<b>偶然成章</b>"
+    "</div>",
+    unsafe_allow_html=True
+)

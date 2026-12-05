@@ -1,0 +1,10 @@
+venv/
+__pycache__/
+.DS_Store
+.streamlit/secrets.toml
+data/**/raw_yearly/
+data/**/raw_contracts/
+data/**/*.bak
+backtest_outputs/
+zhongjin/
+*.png
