@@ -2,6 +2,7 @@ import os
 import glob
 import hmac
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
@@ -153,9 +154,10 @@ with st.sidebar:
     )
 
 
-@st.cache_data
+# ================= 核心缓存函数区（参数不变直接毫秒级调用缓存） =================
+@st.cache_data(show_spinner=False)
 def load_symbol_data(code, file_mtime):
-    """绑定文件修改时间 file_mtime，并过滤收盘价 <= 0 的异常脏数据行"""
+    """缓存单品种清洗后的 DataFrame，绑定文件修改时间戳"""
     fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
     df = pd.read_csv(fp)
     df["date"] = pd.to_datetime(df["date"])
@@ -167,7 +169,8 @@ def load_symbol_data(code, file_mtime):
     return df
 
 
-def run_web_backtest(df, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold):
+def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold):
+    """纯计算内核（高性能字典索引版）"""
     use_hold = (df["hold"] > 0).any()
     rank_col = "hold" if use_hold else "volume"
     min_near_val = 500 if use_hold else max(500, int(min_dom_hold * 0.1))
@@ -192,12 +195,19 @@ def run_web_backtest(df, strategy_dir, threshold_pct, close_pct, roll_days, mult
         day_df = grouped_by_date[current_date]
         date_str = current_date.strftime("%Y-%m-%d")
 
-        active_for_near = day_df[
-            (day_df["expiry_date"] > current_date) & (day_df["volume"] > 0) & (day_df["close"] > 0) & (day_df[rank_col] >= min_near_val)
+        # 构建当日合约快速查找表，避免反复过滤 DataFrame
+        price_map = dict(zip(day_df["contract"], day_df["close"]))
+        roll_map_today = dict(zip(day_df["contract"], day_df["roll_date"]))
+
+        valid_mask = (day_df["volume"] > 0) & (day_df["close"] > 0)
+        valid_day = day_df[valid_mask]
+
+        active_for_near = valid_day[
+            (valid_day["expiry_date"] > current_date) & (valid_day[rank_col] >= min_near_val)
         ].sort_values("expiry_date")
 
-        tradable_df = day_df[
-            (day_df["roll_date"] >= current_date) & (day_df["volume"] > 0) & (day_df["close"] > 0) & (day_df[rank_col] >= min_dom_hold)
+        tradable_df = valid_day[
+            (valid_day["roll_date"] >= current_date) & (valid_day[rank_col] >= min_dom_hold)
         ].sort_values(rank_col, ascending=False)
 
         if active_for_near.empty or tradable_df.empty:
@@ -251,21 +261,19 @@ def run_web_backtest(df, strategy_dir, threshold_pct, close_pct, roll_days, mult
         is_open = (spread_ann <= -threshold_pct) if strategy_dir == "discount_long" else (spread_ann >= threshold_pct)
         is_close = (spread_ann >= close_pct) if strategy_dir == "discount_long" else (spread_ann <= close_pct)
 
-        if pos_contract is not None:
-            pos_rows = day_df[day_df["contract"] == pos_contract]
-            if not pos_rows.empty:
-                curr_p = float(pos_rows.iloc[0]["close"])
-                curr_roll = pos_rows.iloc[0]["roll_date"]
-                if is_close:
-                    close_pos(pos_contract, curr_p, f"升贴水回归({spread_ann*100:.2f}%)平仓")
-                elif current_date >= curr_roll:
-                    old_c = pos_contract
-                    close_pos(old_c, curr_p, f"交割前1月倒数第{roll_days}日挪仓(至{dom_contract})")
-                    if dom_contract != old_c and dom_price > 0:
-                        pos_contract = dom_contract
-                        entry_price = dom_price
-                        entry_date = current_date
-                        entry_spread_ann = spread_ann
+        if pos_contract is not None and pos_contract in price_map:
+            curr_p = float(price_map[pos_contract])
+            curr_roll = roll_map_today[pos_contract]
+            if is_close:
+                close_pos(pos_contract, curr_p, f"升贴水回归({spread_ann*100:.2f}%)平仓")
+            elif current_date >= curr_roll:
+                old_c = pos_contract
+                close_pos(old_c, curr_p, f"交割前1月倒数第{roll_days}日挪仓(至{dom_contract})")
+                if dom_contract != old_c and dom_price > 0:
+                    pos_contract = dom_contract
+                    entry_price = dom_price
+                    entry_date = current_date
+                    entry_spread_ann = spread_ann
 
         if pos_contract is None and is_open and dom_price > 0:
             pos_contract = dom_contract
@@ -274,15 +282,13 @@ def run_web_backtest(df, strategy_dir, threshold_pct, close_pct, roll_days, mult
             entry_spread_ann = spread_ann
 
         f_pnl, f_nom, f_mar = 0.0, 0.0, 0.0
-        if pos_contract is not None and entry_price > 0:
-            pos_rows = day_df[day_df["contract"] == pos_contract]
-            if not pos_rows.empty:
-                cp = float(pos_rows.iloc[0]["close"])
-                if cp > 0:
-                    f_pnl = (cp - entry_price) * multiplier * lots * dir_sign
-                    notional = entry_price * multiplier * lots
-                    f_nom = (f_pnl / notional) if notional > 0 else 0.0
-                    f_mar = (f_pnl / (notional * margin_rate)) if (notional * margin_rate) > 0 else 0.0
+        if pos_contract is not None and entry_price > 0 and pos_contract in price_map:
+            cp = float(price_map[pos_contract])
+            if cp > 0:
+                f_pnl = (cp - entry_price) * multiplier * lots * dir_sign
+                notional = entry_price * multiplier * lots
+                f_nom = (f_pnl / notional) if notional > 0 else 0.0
+                f_mar = (f_pnl / (notional * margin_rate)) if (notional * margin_rate) > 0 else 0.0
 
         daily_records.append({
             "date": current_date,
@@ -293,6 +299,43 @@ def run_web_backtest(df, strategy_dir, threshold_pct, close_pct, roll_days, mult
         })
 
     return pd.DataFrame(trades), pd.DataFrame(daily_records), use_hold
+
+
+@st.cache_data(show_spinner=False, max_entries=200)
+def cached_single_backtest(code, file_mtime, start_d, end_d, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold):
+    """单品种回测缓存：只要传入的所有参数与数据文件未变，直接秒返回缓存结果"""
+    raw_df = load_symbol_data(code, file_mtime)
+    filtered_df = raw_df[(raw_df["date"].dt.date >= start_d) & (raw_df["date"].dt.date <= end_d)]
+    return _core_backtest_engine(
+        filtered_df, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=30)
+def cached_multi_symbols_summary(codes_tuple, mtimes_tuple, multi_start_d, multi_end_d, strategy_dir, threshold_pct, close_pct, roll_days, margin_rate):
+    """全市场多品种汇总缓存：并行计算并整包缓存，参数未变时毫秒级瞬开"""
+    tasks = list(zip(codes_tuple, mtimes_tuple))
+
+    def _run_one(item):
+        code, mtime = item
+        df_c = load_symbol_data(code, mtime)
+        sub_df = df_c[(df_c["date"].dt.date >= multi_start_d) & (df_c["date"].dt.date <= multi_end_d)]
+        if sub_df.empty:
+            return None
+        cname, mult_c, hold_c = SYMBOL_SPECS.get(code, (code, 10, 5000))
+        t_df, d_df, u_hold = _core_backtest_engine(
+            sub_df, strategy_dir, threshold_pct, close_pct, roll_days, mult_c, margin_rate, 1, hold_c
+        )
+        if d_df.empty:
+            return None
+        return (code, cname, t_df, d_df, u_hold)
+
+    results = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for res in pool.map(_run_one, tasks):
+            if res is not None:
+                results.append(res)
+    return results
 
 
 # ================= 双标签页主界面 =================
@@ -328,15 +371,14 @@ with tab_single:
     raw_df = load_symbol_data(selected_code, file_mtime)
 
     min_d, max_d = raw_df["date"].min().date(), raw_df["date"].max().date()
-    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约）")
+    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约 · 已启用智能结果缓存）")
 
     col_d1, col_d2 = st.columns(2)
     start_d = col_d1.date_input("单品种回测起始日期", value=min_d, min_value=min_d, max_value=max_d, key="single_start")
     end_d = col_d2.date_input("单品种回测结束日期", value=max_d, min_value=min_d, max_value=max_d, key="single_end")
 
-    filtered_df = raw_df[(raw_df["date"].dt.date >= start_d) & (raw_df["date"].dt.date <= end_d)].copy()
-    trades_df, daily_df, use_hold = run_web_backtest(
-        filtered_df, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold
+    trades_df, daily_df, use_hold = cached_single_backtest(
+        selected_code, file_mtime, start_d, end_d, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold
     )
 
     m1, m2, m3, m4, m5 = st.columns(5)
@@ -414,33 +456,31 @@ with tab_multi:
     if not chosen_multi_codes:
         st.warning("请至少选择一个商品品种进行汇总对比。")
     else:
+        valid_codes, valid_mtimes = [], []
+        for code in chosen_multi_codes:
+            fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
+            if os.path.exists(fp):
+                valid_codes.append(code)
+                valid_mtimes.append(os.path.getmtime(fp))
+
+        with st.spinner("正在计算或读取全品种缓存结果..."):
+            multi_results = cached_multi_symbols_summary(
+                tuple(valid_codes),
+                tuple(valid_mtimes),
+                multi_start_d,
+                multi_end_d,
+                strategy_dir,
+                threshold_pct,
+                close_pct,
+                roll_days,
+                margin_rate
+            )
+
         fig_multi = go.Figure()
         summary_rows = []
         equal_weight_series_list = []
 
-        prog = st.progress(0, text="正在计算全品种统一区间无杠杆累计收益率...")
-        total_m = len(chosen_multi_codes)
-
-        for idx, code in enumerate(chosen_multi_codes):
-            fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
-            if not os.path.exists(fp):
-                continue
-
-            df_c = load_symbol_data(code, os.path.getmtime(fp))
-            sub_df = df_c[(df_c["date"].dt.date >= multi_start_d) & (df_c["date"].dt.date <= multi_end_d)].copy()
-
-            if sub_df.empty:
-                prog.progress(int((idx + 1) / total_m * 100), text=f"计算中 ({idx+1}/{total_m})...")
-                continue
-
-            cname, mult_c, hold_c = SYMBOL_SPECS.get(code, (code, 10, 5000))
-            t_df, d_df, u_hold = run_web_backtest(
-                sub_df, strategy_dir, threshold_pct, close_pct, roll_days, mult_c, margin_rate, 1, hold_c
-            )
-
-            if d_df.empty:
-                continue
-
+        for code, cname, t_df, d_df, u_hold in multi_results:
             fig_multi.add_trace(go.Scatter(
                 x=d_df["date"],
                 y=d_df["cum_nominal_ret"],
@@ -470,10 +510,6 @@ with tab_multi:
                 "资金占用率(%)": round(h_ratio, 1),
                 "主力判定": "持仓量" if u_hold else "成交量"
             })
-
-            prog.progress(int((idx + 1) / total_m * 100), text=f"已完成 {idx+1}/{total_m} 个品种...")
-
-        prog.empty()
 
         if equal_weight_series_list:
             combined_df = pd.concat(equal_weight_series_list, axis=1).ffill().fillna(0.0)
