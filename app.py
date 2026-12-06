@@ -193,19 +193,29 @@ def load_symbol_data(code, file_mtime):
 
 
 def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold):
-    """高性能回测计算内核（含字典映射加速与零价格除零防御）"""
-    use_hold = (df["hold"] > 0).any()
+    """优化后的回测计算内核：减少循环内重复 DataFrame 构造与过滤开销"""
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame(), False
+
+    use_hold = bool((df["hold"] > 0).any())
     rank_col = "hold" if use_hold else "volume"
     min_near_val = 500 if use_hold else max(500, int(min_dom_hold * 0.1))
 
-    trading_days = sorted(df["date"].unique())
-    if not trading_days:
+    # 预先过滤掉无效行情行，避免每天重复 mask
+    clean_df = df[(df["volume"] > 0) & (df["close"] > 0)]
+    if clean_df.empty:
         return pd.DataFrame(), pd.DataFrame(), use_hold
 
+    trading_days = sorted(df["date"].unique())
     roll_date_map = get_exact_roll_date_map(df, trading_days, roll_days)
-    df = df.copy()
-    df["roll_date"] = df["contract"].map(roll_date_map)
-    grouped_by_date = dict(tuple(df.groupby("date")))
+
+    # 全量价格表与挪仓日表预映射
+    work_df = df[["date", "contract", "close", "expiry_date", "days_to_expiry", "volume", "hold"]].copy()
+    work_df["roll_date"] = work_df["contract"].map(roll_date_map)
+    all_groups = dict(tuple(work_df.groupby("date")))
+
+    clean_work = work_df[(work_df["volume"] > 0) & (work_df["close"] > 0)]
+    valid_groups = dict(tuple(clean_work.groupby("date")))
 
     dir_sign = -1 if strategy_dir == "premium_short" else 1
     dir_label = "做空" if dir_sign == -1 else "做多"
@@ -215,23 +225,19 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
     trades, daily_records = [], []
 
     for current_date in trading_days:
-        day_df = grouped_by_date[current_date]
         date_str = current_date.strftime("%Y-%m-%d")
+        raw_day = all_groups.get(current_date)
+        v_day = valid_groups.get(current_date)
 
-        price_map = dict(zip(day_df["contract"], day_df["close"]))
-        roll_map_today = dict(zip(day_df["contract"], day_df["roll_date"]))
+        price_map = {}
+        roll_map_today = {}
+        if raw_day is not None and not raw_day.empty:
+            for row in raw_day.itertuples(index=False):
+                c_code = row.contract
+                price_map[c_code] = float(row.close)
+                roll_map_today[c_code] = row.roll_date
 
-        valid_day = day_df[(day_df["volume"] > 0) & (day_df["close"] > 0)]
-
-        active_for_near = valid_day[
-            (valid_day["expiry_date"] > current_date) & (valid_day[rank_col] >= min_near_val)
-        ].sort_values("expiry_date")
-
-        tradable_df = valid_day[
-            (valid_day["roll_date"] >= current_date) & (valid_day[rank_col] >= min_dom_hold)
-        ].sort_values(rank_col, ascending=False)
-
-        if active_for_near.empty or tradable_df.empty:
+        if v_day is None or v_day.empty:
             daily_records.append({
                 "date": current_date,
                 "cum_pnl": cum_pnl,
@@ -241,9 +247,30 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
             })
             continue
 
-        near_row, dom_row = active_for_near.iloc[0], tradable_df.iloc[0]
-        near_contract, near_price, near_days = near_row["contract"], float(near_row["close"]), int(near_row["days_to_expiry"])
-        dom_contract, dom_price, dom_days = dom_row["contract"], float(dom_row["close"]), int(dom_row["days_to_expiry"])
+        near_candidates = []
+        dom_candidates = []
+        for row in v_day.itertuples(index=False):
+            r_val = float(row.hold) if use_hold else float(row.volume)
+            if row.expiry_date > current_date and r_val >= min_near_val:
+                near_candidates.append((row.expiry_date, row.contract, float(row.close), int(row.days_to_expiry)))
+            if row.roll_date >= current_date and r_val >= min_dom_hold:
+                dom_candidates.append((r_val, row.contract, float(row.close), int(row.days_to_expiry)))
+
+        if not near_candidates or not dom_candidates:
+            daily_records.append({
+                "date": current_date,
+                "cum_pnl": cum_pnl,
+                "cum_nominal_ret": cum_nominal_ret * 100,
+                "cum_margin_ret": cum_margin_ret * 100,
+                "position": pos_contract or "空仓"
+            })
+            continue
+
+        near_candidates.sort(key=lambda x: x[0])
+        dom_candidates.sort(key=lambda x: x[0], reverse=True)
+
+        _, near_contract, near_price, near_days = near_candidates[0]
+        _, dom_contract, dom_price, dom_days = dom_candidates[0]
 
         if dom_contract == near_contract or (dom_days - near_days) <= 0 or near_price <= 0 or dom_price <= 0:
             spread_ann = 0.0
@@ -283,7 +310,7 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
         is_close = (spread_ann >= close_pct) if strategy_dir == "discount_long" else (spread_ann <= close_pct)
 
         if pos_contract is not None and pos_contract in price_map:
-            curr_p = float(price_map[pos_contract])
+            curr_p = price_map[pos_contract]
             curr_roll = roll_map_today[pos_contract]
             if is_close:
                 close_pos(pos_contract, curr_p, f"升贴水回归({spread_ann*100:.2f}%)平仓")
@@ -304,7 +331,7 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
 
         f_pnl, f_nom, f_mar = 0.0, 0.0, 0.0
         if pos_contract is not None and entry_price > 0 and pos_contract in price_map:
-            cp = float(price_map[pos_contract])
+            cp = price_map[pos_contract]
             if cp > 0:
                 f_pnl = (cp - entry_price) * multiplier * lots * dir_sign
                 notional = entry_price * multiplier * lots
@@ -324,7 +351,6 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
 
 @st.cache_data(show_spinner=False, max_entries=200)
 def cached_single_backtest(code, file_mtime, start_d, end_d, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold):
-    """单品种回测内存缓存：参数与文件时间戳未变时直接命中返回"""
     raw_df = load_symbol_data(code, file_mtime)
     filtered_df = raw_df[(raw_df["date"].dt.date >= start_d) & (raw_df["date"].dt.date <= end_d)]
     return _core_backtest_engine(
@@ -360,7 +386,6 @@ with tab_single:
                 st.cache_data.clear()
             st.rerun()
 
-    # 实时加载进度提示框
     load_status_box = st.empty()
     load_status_box.info(f"⏳ 正在加载 **{default_name} ({selected_code})** 历史行情底库，请稍候...")
 
@@ -370,7 +395,6 @@ with tab_single:
 
     min_d, max_d = raw_df["date"].min().date(), raw_df["date"].max().date()
 
-    # 关键修复：key 绑定 selected_code，切换品种时自动重置为该品种最早合约日期至最新日期
     col_d1, col_d2 = st.columns(2)
     start_d = col_d1.date_input(
         "单品种回测起始日期（默认最早合约日期）",
@@ -393,7 +417,7 @@ with tab_single:
     )
     load_status_box.empty()
 
-    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约 · 已启用磁盘 + 内存双层缓存）")
+    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约 · 已启用极速内核 + 缓存）")
 
     m1, m2, m3, m4, m5 = st.columns(5)
     win_rate = (trades_df["单笔盈亏(元)"] > 0).mean() * 100 if not trades_df.empty else 0.0
@@ -476,7 +500,6 @@ with tab_multi:
             if os.path.exists(fp):
                 valid_tasks.append((code, os.path.getmtime(fp)))
 
-        # 用 session_state 缓存整包汇总结果，首次计算时实时展示进度条
         cache_sig = (
             tuple(valid_tasks), multi_start_d, multi_end_d,
             strategy_dir, threshold_pct, close_pct, roll_days, margin_rate
@@ -505,7 +528,7 @@ with tab_multi:
 
             raw_results_map = {}
             done_t = 0
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with ThreadPoolExecutor(max_workers=3) as pool:
                 future_to_code = {pool.submit(_compute_single_for_multi, task): task[0] for task in valid_tasks}
                 for fut in as_completed(future_to_code):
                     code = future_to_code[fut]
