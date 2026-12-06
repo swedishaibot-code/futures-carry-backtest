@@ -2,7 +2,7 @@ import os
 import glob
 import hmac
 import datetime
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
@@ -178,7 +178,6 @@ def load_symbol_data(code, file_mtime):
     df["close"] = pd.to_numeric(df["close"], errors="coerce").fillna(0)
     df = df[df["close"] > 0].copy()
 
-    # 清理该品种旧时间戳的过期 parquet 文件
     for old_pq in glob.glob(os.path.join(CACHE_DIR, f"{code}_*.parquet")):
         if old_pq != pq_fp:
             try:
@@ -333,33 +332,6 @@ def cached_single_backtest(code, file_mtime, start_d, end_d, strategy_dir, thres
     )
 
 
-@st.cache_data(show_spinner=False, max_entries=30)
-def cached_multi_symbols_summary(codes_tuple, mtimes_tuple, multi_start_d, multi_end_d, strategy_dir, threshold_pct, close_pct, roll_days, margin_rate):
-    """全市场多品种汇总缓存：4 线程并行计算并整包缓存"""
-    tasks = list(zip(codes_tuple, mtimes_tuple))
-
-    def _run_one(item):
-        code, mtime = item
-        df_c = load_symbol_data(code, mtime)
-        sub_df = df_c[(df_c["date"].dt.date >= multi_start_d) & (df_c["date"].dt.date <= multi_end_d)]
-        if sub_df.empty:
-            return None
-        cname, mult_c, hold_c = SYMBOL_SPECS.get(code, (code, 10, 5000))
-        t_df, d_df, u_hold = _core_backtest_engine(
-            sub_df, strategy_dir, threshold_pct, close_pct, roll_days, mult_c, margin_rate, 1, hold_c
-        )
-        if d_df.empty:
-            return None
-        return (code, cname, t_df, d_df, u_hold)
-
-    results = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for res in pool.map(_run_one, tasks):
-            if res is not None:
-                results.append(res)
-    return results
-
-
 # ================= 双标签页主界面 =================
 tab_single, tab_multi = st.tabs(["📊 单品种深度回测", "🌐 全市场多品种汇总对比（同图无杠杆累计收益率）"])
 
@@ -377,9 +349,9 @@ with tab_single:
     default_name, default_mult, default_hold = SYMBOL_SPECS.get(selected_code, (selected_code, 10, 5000))
 
     with sel_col2:
-        multiplier = st.number_input("每手合约乘数", min_value=1, value=int(default_mult))
+        multiplier = st.number_input("每手合约乘数", min_value=1, value=int(default_mult), key=f"mult_{selected_code}")
     with sel_col3:
-        min_dom_hold = st.number_input("主力活跃门槛 (手)", min_value=100, value=int(default_hold), step=500)
+        min_dom_hold = st.number_input("主力活跃门槛 (手)", min_value=100, value=int(default_hold), step=500, key=f"hold_{selected_code}")
     with sel_col4:
         st.markdown("<br>", unsafe_allow_html=True)
         if st.button(f"⚡ 刷新 {selected_code} 数据", width="stretch"):
@@ -388,20 +360,40 @@ with tab_single:
                 st.cache_data.clear()
             st.rerun()
 
+    # 实时加载进度提示框
+    load_status_box = st.empty()
+    load_status_box.info(f"⏳ 正在加载 **{default_name} ({selected_code})** 历史行情底库，请稍候...")
+
     target_fp = os.path.join(DATA_ROOT, f"futures_data_{selected_code}", f"{selected_code}_ALL_HISTORY.csv")
     file_mtime = os.path.getmtime(target_fp) if os.path.exists(target_fp) else 0
     raw_df = load_symbol_data(selected_code, file_mtime)
 
     min_d, max_d = raw_df["date"].min().date(), raw_df["date"].max().date()
-    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约 · 已启用磁盘 + 内存双层缓存）")
 
+    # 关键修复：key 绑定 selected_code，切换品种时自动重置为该品种最早合约日期至最新日期
     col_d1, col_d2 = st.columns(2)
-    start_d = col_d1.date_input("单品种回测起始日期", value=min_d, min_value=min_d, max_value=max_d, key="single_start")
-    end_d = col_d2.date_input("单品种回测结束日期", value=max_d, min_value=min_d, max_value=max_d, key="single_end")
+    start_d = col_d1.date_input(
+        "单品种回测起始日期（默认最早合约日期）",
+        value=min_d,
+        min_value=min_d,
+        max_value=max_d,
+        key=f"single_start_{selected_code}"
+    )
+    end_d = col_d2.date_input(
+        "单品种回测结束日期",
+        value=max_d,
+        min_value=min_d,
+        max_value=max_d,
+        key=f"single_end_{selected_code}"
+    )
 
+    load_status_box.info(f"⚙️ 正在计算 **{default_name} ({selected_code})** `{start_d}` 至 `{end_d}` 跨期升贴水回测...")
     trades_df, daily_df, use_hold = cached_single_backtest(
         selected_code, file_mtime, start_d, end_d, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold
     )
+    load_status_box.empty()
+
+    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约 · 已启用磁盘 + 内存双层缓存）")
 
     m1, m2, m3, m4, m5 = st.columns(5)
     win_rate = (trades_df["单笔盈亏(元)"] > 0).mean() * 100 if not trades_df.empty else 0.0
@@ -437,7 +429,7 @@ with tab_single:
         st.info("当前参数组合下未触发任何交易，可尝试调低左侧「开仓年化升贴水阈值」。")
 
 # -------------------------------------------------------------------------
-# TAB 2: 全市场多品种汇总对比（同图无杠杆累计总市值收益率）
+# TAB 2: 全市场多品种汇总对比（同图无杠杆累计总市值收益率 + 实时进度条）
 # -------------------------------------------------------------------------
 with tab_multi:
     st.markdown(
@@ -478,25 +470,60 @@ with tab_multi:
     if not chosen_multi_codes:
         st.warning("请至少选择一个商品品种进行汇总对比。")
     else:
-        valid_codes, valid_mtimes = [], []
+        valid_tasks = []
         for code in chosen_multi_codes:
             fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
             if os.path.exists(fp):
-                valid_codes.append(code)
-                valid_mtimes.append(os.path.getmtime(fp))
+                valid_tasks.append((code, os.path.getmtime(fp)))
 
-        with st.spinner("正在计算或读取全品种缓存结果..."):
-            multi_results = cached_multi_symbols_summary(
-                tuple(valid_codes),
-                tuple(valid_mtimes),
-                multi_start_d,
-                multi_end_d,
-                strategy_dir,
-                threshold_pct,
-                close_pct,
-                roll_days,
-                margin_rate
-            )
+        # 用 session_state 缓存整包汇总结果，首次计算时实时展示进度条
+        cache_sig = (
+            tuple(valid_tasks), multi_start_d, multi_end_d,
+            strategy_dir, threshold_pct, close_pct, roll_days, margin_rate
+        )
+
+        if st.session_state.get("multi_cache_sig") == cache_sig and "multi_cache_res" in st.session_state:
+            multi_results = st.session_state["multi_cache_res"]
+        else:
+            total_t = len(valid_tasks)
+            multi_prog = st.progress(0, text=f"⏳ 正在加载并计算全市场品种: 0 / {total_t}...")
+
+            def _compute_single_for_multi(item):
+                code, mtime = item
+                df_c = load_symbol_data(code, mtime)
+                sub_df = df_c[(df_c["date"].dt.date >= multi_start_d) & (df_c["date"].dt.date <= multi_end_d)]
+                if sub_df.empty:
+                    return (code, None)
+                cname, mult_c, hold_c = SYMBOL_SPECS.get(code, (code, 10, 5000))
+                t_df, d_df, u_hold = cached_single_backtest(
+                    code, mtime, multi_start_d, multi_end_d,
+                    strategy_dir, threshold_pct, close_pct, roll_days, mult_c, margin_rate, 1, hold_c
+                )
+                if d_df.empty:
+                    return (code, None)
+                return (code, (code, cname, t_df, d_df, u_hold))
+
+            raw_results_map = {}
+            done_t = 0
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                future_to_code = {pool.submit(_compute_single_for_multi, task): task[0] for task in valid_tasks}
+                for fut in as_completed(future_to_code):
+                    code = future_to_code[fut]
+                    done_t += 1
+                    cname = code_labels.get(code, code)
+                    pct = int(done_t / total_t * 100) if total_t > 0 else 100
+                    multi_prog.progress(pct, text=f"⏳ 正在加载并计算全市场品种: {done_t} / {total_t} ({code} - {cname})...")
+                    try:
+                        _, res_item = fut.result()
+                        if res_item is not None:
+                            raw_results_map[code] = res_item
+                    except Exception:
+                        pass
+
+            multi_prog.empty()
+            multi_results = [raw_results_map[c] for c, _ in valid_tasks if c in raw_results_map]
+            st.session_state["multi_cache_sig"] = cache_sig
+            st.session_state["multi_cache_res"] = multi_results
 
         fig_multi = go.Figure()
         summary_rows = []
