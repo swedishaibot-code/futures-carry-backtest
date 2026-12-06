@@ -12,6 +12,9 @@ from step2_backtest import SYMBOL_SPECS, DATA_ROOT, get_exact_roll_date_map
 from convert_zhongjin import scan_and_convert_all
 from update_latest import update_all
 
+CACHE_DIR = os.path.join(DATA_ROOT, ".cache_parquet")
+os.makedirs(CACHE_DIR, exist_ok=True)
+
 st.set_page_config(
     page_title="商品期货跨期升贴水回测系统 | Nordic Capital Notes",
     page_icon="📈",
@@ -154,11 +157,19 @@ with st.sidebar:
     )
 
 
-# ================= 核心缓存函数区（参数不变直接毫秒级调用缓存） =================
+# ================= 双层持久化数据加载与核心计算缓存 =================
 @st.cache_data(show_spinner=False)
 def load_symbol_data(code, file_mtime):
-    """缓存单品种清洗后的 DataFrame，绑定文件修改时间戳"""
+    """优先读取本地持久化 parquet 缓存（跨休眠/重启秒读），无缓存时解析 CSV 并落盘"""
     fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
+    pq_fp = os.path.join(CACHE_DIR, f"{code}_{int(file_mtime)}.parquet")
+
+    if os.path.exists(pq_fp):
+        try:
+            return pd.read_parquet(pq_fp)
+        except Exception:
+            pass
+
     df = pd.read_csv(fp)
     df["date"] = pd.to_datetime(df["date"])
     df["expiry_date"] = pd.to_datetime(df["expiry_date"])
@@ -166,11 +177,24 @@ def load_symbol_data(code, file_mtime):
     df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0)
     df["close"] = pd.to_numeric(df["close"], errors="coerce").fillna(0)
     df = df[df["close"] > 0].copy()
+
+    # 清理该品种旧时间戳的过期 parquet 文件
+    for old_pq in glob.glob(os.path.join(CACHE_DIR, f"{code}_*.parquet")):
+        if old_pq != pq_fp:
+            try:
+                os.remove(old_pq)
+            except Exception:
+                pass
+
+    try:
+        df.to_parquet(pq_fp, index=False)
+    except Exception:
+        pass
     return df
 
 
 def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold):
-    """纯计算内核（高性能字典索引版）"""
+    """高性能回测计算内核（含字典映射加速与零价格除零防御）"""
     use_hold = (df["hold"] > 0).any()
     rank_col = "hold" if use_hold else "volume"
     min_near_val = 500 if use_hold else max(500, int(min_dom_hold * 0.1))
@@ -195,12 +219,10 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
         day_df = grouped_by_date[current_date]
         date_str = current_date.strftime("%Y-%m-%d")
 
-        # 构建当日合约快速查找表，避免反复过滤 DataFrame
         price_map = dict(zip(day_df["contract"], day_df["close"]))
         roll_map_today = dict(zip(day_df["contract"], day_df["roll_date"]))
 
-        valid_mask = (day_df["volume"] > 0) & (day_df["close"] > 0)
-        valid_day = day_df[valid_mask]
+        valid_day = day_df[(day_df["volume"] > 0) & (day_df["close"] > 0)]
 
         active_for_near = valid_day[
             (valid_day["expiry_date"] > current_date) & (valid_day[rank_col] >= min_near_val)
@@ -303,7 +325,7 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
 
 @st.cache_data(show_spinner=False, max_entries=200)
 def cached_single_backtest(code, file_mtime, start_d, end_d, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold):
-    """单品种回测缓存：只要传入的所有参数与数据文件未变，直接秒返回缓存结果"""
+    """单品种回测内存缓存：参数与文件时间戳未变时直接命中返回"""
     raw_df = load_symbol_data(code, file_mtime)
     filtered_df = raw_df[(raw_df["date"].dt.date >= start_d) & (raw_df["date"].dt.date <= end_d)]
     return _core_backtest_engine(
@@ -313,7 +335,7 @@ def cached_single_backtest(code, file_mtime, start_d, end_d, strategy_dir, thres
 
 @st.cache_data(show_spinner=False, max_entries=30)
 def cached_multi_symbols_summary(codes_tuple, mtimes_tuple, multi_start_d, multi_end_d, strategy_dir, threshold_pct, close_pct, roll_days, margin_rate):
-    """全市场多品种汇总缓存：并行计算并整包缓存，参数未变时毫秒级瞬开"""
+    """全市场多品种汇总缓存：4 线程并行计算并整包缓存"""
     tasks = list(zip(codes_tuple, mtimes_tuple))
 
     def _run_one(item):
@@ -371,7 +393,7 @@ with tab_single:
     raw_df = load_symbol_data(selected_code, file_mtime)
 
     min_d, max_d = raw_df["date"].min().date(), raw_df["date"].max().date()
-    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约 · 已启用智能结果缓存）")
+    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约 · 已启用磁盘 + 内存双层缓存）")
 
     col_d1, col_d2 = st.columns(2)
     start_d = col_d1.date_input("单品种回测起始日期", value=min_d, min_value=min_d, max_value=max_d, key="single_start")
