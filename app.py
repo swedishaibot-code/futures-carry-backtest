@@ -62,12 +62,6 @@ def check_authentication():
                 else:
                     st.error("❌ 用户名或密码错误，请核对后重试（如需开通访问权限请联系作者）。")
 
-        st.divider()
-        st.info(
-            "🌐 **Patreon 会员频道**：[Nordic Capital Notes | 北欧资产配置笔记](https://www.patreon.com/NordicCapitalNotes)\n\n"
-            "💬 **微信公众号**：**偶然成章**（打开微信搜索关注）"
-        )
-
     return False
 
 
@@ -75,12 +69,8 @@ if not check_authentication():
     st.stop()
 
 
-# ================= 顶部标题与频道署名 =================
+# ================= 顶部标题 =================
 st.title("📈 商品期货跨期升贴水（期限结构）策略回测工作台")
-st.markdown(
-    "🔗 **Patreon 会员频道**：[Nordic Capital Notes | 北欧资产配置笔记](https://www.patreon.com/NordicCapitalNotes) "
-    "&nbsp;&nbsp;|&nbsp;&nbsp; 📱 **微信公众号**：**偶然成章**（微信搜索公众号名称即可关注）"
-)
 
 # ================= 扫描本地可用品种 =================
 local_files = sorted(glob.glob(os.path.join(DATA_ROOT, "futures_data_*", "*_ALL_HISTORY.csv")))
@@ -146,17 +136,6 @@ with st.sidebar:
             st.session_state.pop("multi_summary_store", None)
             st.success("扫描转换完成！")
             st.rerun()
-
-    # ================= 侧边栏底部频道推广卡片 =================
-    st.divider()
-    st.info(
-        "**关于作者与更多投研笔记**\n\n"
-        "🌐 **Patreon 频道**：\n"
-        "[Nordic Capital Notes | 北欧资产配置笔记](https://www.patreon.com/NordicCapitalNotes)\n\n"
-        "💬 **微信公众号**：\n"
-        "**偶然成章**\n"
-        "（打开微信搜索关注，获取全球资产配置与量化策略观察）"
-    )
 
 
 # ================= 双层持久化数据加载与核心计算缓存 =================
@@ -656,12 +635,11 @@ with tab_multi:
             )
             st.dataframe(summary_df, width="stretch")
 
-# ================= 页面底部页脚 =================
+# ================= 页面右下角/底部署名 =================
 st.divider()
 st.markdown(
-    "<div style='text-align: center; color: #666; font-size: 0.9em;'>"
-    "策略研究与数据工具由 <a href='https://www.patreon.com/NordicCapitalNotes' target='_blank'>Nordic Capital Notes | 北欧资产配置笔记</a> 提供支持 "
-    "｜ 微信公众号：<b>偶然成章</b>"
+    "<div style='text-align: right; color: #666; font-size: 0.9em;'>"
+    "策略研究与数据工具由 Nordic Capital Notes | 北欧资产配置笔记 提供支持 ｜ 微信公众号：<b>偶然成章</b>"
     "</div>",
     unsafe_allow_html=True
 )
