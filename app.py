@@ -82,6 +82,39 @@ if not available_codes:
 
 code_labels = {c: SYMBOL_SPECS.get(c, (c, 10, 5000))[0] for c in available_codes}
 
+
+@st.cache_data(show_spinner=False)
+def get_data_freshness_status(codes_tuple, mtimes_tuple):
+    """快速读取各品种历史文件尾部日期，统计最新交易日与距今天数"""
+    latest_dates_per_code = {}
+    for code, _ in zip(codes_tuple, mtimes_tuple):
+        fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
+        if not os.path.exists(fp):
+            continue
+        try:
+            # 优先只读最后几行获取最大日期，极快
+            tail_df = pd.read_csv(fp, usecols=["date"]).tail(200)
+            if not tail_df.empty:
+                d_max = pd.to_datetime(tail_df["date"], errors="coerce").max()
+                if pd.notna(d_max):
+                    latest_dates_per_code[code] = d_max.date()
+        except Exception:
+            try:
+                full_d = pd.to_datetime(pd.read_csv(fp, usecols=["date"])["date"], errors="coerce").max()
+                if pd.notna(full_d):
+                    latest_dates_per_code[code] = full_d.date()
+            except Exception:
+                pass
+
+    if not latest_dates_per_code:
+        return None, 0, 0
+
+    market_latest_date = max(latest_dates_per_code.values())
+    lag_days = max(0, (datetime.date.today() - market_latest_date).days)
+    behind_count = sum(1 for d in latest_dates_per_code.values() if d < market_latest_date)
+    return market_latest_date, lag_days, behind_count
+
+
 # ================= 侧边栏：全局共享策略与资金参数 =================
 with st.sidebar:
     user_col1, user_col2 = st.columns([2, 1])
@@ -112,6 +145,25 @@ with st.sidebar:
     # ================= 数据更新与同步控制区 =================
     st.divider()
     st.subheader("📡 行情数据增量更新")
+
+    fresh_mtimes = tuple(
+        os.path.getmtime(os.path.join(DATA_ROOT, f"futures_data_{c}", f"{c}_ALL_HISTORY.csv"))
+        for c in available_codes
+        if os.path.exists(os.path.join(DATA_ROOT, f"futures_data_{c}", f"{c}_ALL_HISTORY.csv"))
+    )
+    market_latest_date, lag_days, behind_count = get_data_freshness_status(tuple(available_codes), fresh_mtimes)
+
+    if market_latest_date is not None:
+        behind_note = f"，另有 {behind_count} 个品种滞后" if behind_count > 0 else "（全品种对齐）"
+        if lag_days <= 1:
+            st.success(f"✅ 最新数据日期：**`{market_latest_date}`**（距今 {lag_days} 天{behind_note}）")
+        elif lag_days <= 4:
+            st.warning(f"⚠️ 最新数据日期：**`{market_latest_date}`**（已 **{lag_days} 天**未更新{behind_note}，建议刷新）")
+        else:
+            st.error(f"🚨 最新数据日期：**`{market_latest_date}`**（已 **{lag_days} 天**未更新{behind_note}，请尽快刷新！）")
+    else:
+        st.info("ℹ️ 暂无法识别本地行情最新日期")
+
     if st.button("🔄 一键刷新全市场所有品种数据", width="stretch"):
         progress_bar = st.progress(0, text="正在准备全市场品种队列...")
 
