@@ -134,6 +134,7 @@ with st.sidebar:
 
         update_all(None, progress_callback=on_batch_progress)
         st.cache_data.clear()
+        st.session_state.pop("multi_summary_store", None)
         st.success("全市场最新数据刷新完成！")
         st.rerun()
 
@@ -142,6 +143,7 @@ with st.sidebar:
             with st.spinner("正在扫描转换本地中金导出文件..."):
                 scan_and_convert_all(force_rebuild=False)
                 st.cache_data.clear()
+            st.session_state.pop("multi_summary_store", None)
             st.success("扫描转换完成！")
             st.rerun()
 
@@ -346,56 +348,13 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
     return pd.DataFrame(trades), pd.DataFrame(daily_records), use_hold
 
 
-@st.cache_data(show_spinner=False, max_entries=200)
+@st.cache_data(show_spinner=False, max_entries=300)
 def cached_single_backtest(code, file_mtime, start_d, end_d, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold):
     raw_df = load_symbol_data(code, file_mtime)
     filtered_df = raw_df[(raw_df["date"].dt.date >= start_d) & (raw_df["date"].dt.date <= end_d)]
     return _core_backtest_engine(
         filtered_df, strategy_dir, threshold_pct, close_pct, roll_days, multiplier, margin_rate, lots, min_dom_hold
     )
-
-
-@st.cache_data(show_spinner=False, max_entries=20)
-def cached_shared_multi_summary(tasks_tuple, multi_start_d, multi_end_d, strategy_dir, threshold_pct, close_pct, roll_days, margin_rate):
-    """跨会话共享的全市场汇总缓存：任一用户算过一次后，其他用户直接秒读"""
-    results = []
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        future_to_code = {}
-        for code, mtime in tasks_tuple:
-            cname, mult_c, hold_c = SYMBOL_SPECS.get(code, (code, 10, 5000))
-            fut = pool.submit(
-                cached_single_backtest,
-                code, mtime, multi_start_d, multi_end_d,
-                strategy_dir, threshold_pct, close_pct, roll_days, mult_c, margin_rate, 1, hold_c
-            )
-            future_to_code[fut] = (code, cname)
-
-        for fut in as_completed(future_to_code):
-            code, cname = future_to_code[fut]
-            try:
-                t_df, d_df, u_hold = fut.result()
-                if d_df is not None and not d_df.empty:
-                    slim_d = d_df[["date", "cum_nominal_ret", "cum_margin_ret", "position"]].copy()
-                    final_nom = float(d_df["cum_nominal_ret"].iloc[-1])
-                    final_mar = float(d_df["cum_margin_ret"].iloc[-1])
-                    w_rate = float((t_df["单笔盈亏(元)"] > 0).mean() * 100) if not t_df.empty else 0.0
-                    h_ratio = float((d_df["position"] != "空仓").mean() * 100)
-                    results.append({
-                        "code": code,
-                        "cname": cname,
-                        "slim_d": slim_d,
-                        "start_str": d_df["date"].min().strftime("%Y-%m-%d"),
-                        "end_str": d_df["date"].max().strftime("%Y-%m-%d"),
-                        "final_nom": final_nom,
-                        "final_mar": final_mar,
-                        "trade_count": int(len(t_df)),
-                        "win_rate": w_rate,
-                        "hold_ratio": h_ratio,
-                        "use_hold": bool(u_hold)
-                    })
-            except Exception:
-                pass
-    return results
 
 
 # ================= 双标签页主界面 =================
@@ -424,6 +383,7 @@ with tab_single:
             with st.spinner(f"正在拉取 {selected_code} 最新行情..."):
                 update_all([selected_code])
                 st.cache_data.clear()
+            st.session_state.pop("multi_summary_store", None)
             st.rerun()
 
     load_status_box = st.empty()
@@ -493,7 +453,7 @@ with tab_single:
         st.info("当前参数组合下未触发任何交易，可尝试调低左侧「开仓年化升贴水阈值」。")
 
 # -------------------------------------------------------------------------
-# TAB 2: 全市场多品种汇总对比（同图无杠杆累计总市值收益率）
+# TAB 2: 全市场多品种汇总对比（带逐品种实时进度条）
 # -------------------------------------------------------------------------
 with tab_multi:
     st.markdown(
@@ -541,17 +501,76 @@ with tab_multi:
     if not chosen_multi_codes:
         st.warning("请至少选择一个商品品种进行汇总对比。")
     else:
-        valid_tasks = tuple(
+        valid_tasks = [
             (code, os.path.getmtime(os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")))
             for code in chosen_multi_codes
             if os.path.exists(os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv"))
-        )
+        ]
 
-        with st.spinner(f"正在计算或读取 {len(valid_tasks)} 个品种的跨期汇总缓存..."):
-            multi_results = cached_shared_multi_summary(
-                valid_tasks, multi_start_d, multi_end_d,
-                strategy_dir, threshold_pct, close_pct, roll_days, margin_rate
-            )
+        params_sig = (multi_start_d, multi_end_d, strategy_dir, threshold_pct, close_pct, roll_days, margin_rate)
+        store = st.session_state.setdefault("multi_summary_store", {})
+        if store.get("params_sig") != params_sig:
+            store["params_sig"] = params_sig
+            store["items"] = {}
+
+        cached_items = store["items"]
+        missing_tasks = [
+            (c, m) for (c, m) in valid_tasks
+            if c not in cached_items or cached_items[c]["mtime"] != m
+        ]
+
+        if missing_tasks:
+            total_m = len(missing_tasks)
+            done_m = 0
+            prog_bar = st.progress(0, text=f"⏳ 正在准备计算 {total_m} 个品种...")
+
+            def _run_one_symbol(task_item):
+                c_code, f_mtime = task_item
+                cname, mult_c, hold_c = SYMBOL_SPECS.get(c_code, (c_code, 10, 5000))
+                t_df, d_df, u_hold = cached_single_backtest(
+                    c_code, f_mtime, multi_start_d, multi_end_d,
+                    strategy_dir, threshold_pct, close_pct, roll_days, mult_c, margin_rate, 1, hold_c
+                )
+                if d_df is None or d_df.empty:
+                    return c_code, None
+                slim_d = d_df[["date", "cum_nominal_ret", "cum_margin_ret", "position"]].copy()
+                return c_code, {
+                    "mtime": f_mtime,
+                    "code": c_code,
+                    "cname": cname,
+                    "slim_d": slim_d,
+                    "start_str": d_df["date"].min().strftime("%Y-%m-%d"),
+                    "end_str": d_df["date"].max().strftime("%Y-%m-%d"),
+                    "final_nom": float(d_df["cum_nominal_ret"].iloc[-1]),
+                    "final_mar": float(d_df["cum_margin_ret"].iloc[-1]),
+                    "trade_count": int(len(t_df)),
+                    "win_rate": float((t_df["单笔盈亏(元)"] > 0).mean() * 100) if not t_df.empty else 0.0,
+                    "hold_ratio": float((d_df["position"] != "空仓").mean() * 100),
+                    "use_hold": bool(u_hold)
+                }
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_map = {pool.submit(_run_one_symbol, t): t[0] for t in missing_tasks}
+                for fut in as_completed(fut_map):
+                    c_code = fut_map[fut]
+                    done_m += 1
+                    cname = code_labels.get(c_code, c_code)
+                    pct = int(done_m / total_m * 100) if total_m > 0 else 100
+                    prog_bar.progress(
+                        pct,
+                        text=f"⏳ 正在计算全市场品种: {done_m} / {total_m}（刚完成：{c_code} - {cname}）"
+                    )
+                    try:
+                        _, rec = fut.result()
+                        if rec is not None:
+                            cached_items[c_code] = rec
+                    except Exception:
+                        pass
+
+            prog_bar.progress(100, text=f"✅ 本次 {total_m} 个品种计算完成，正在生成图表与排行榜...")
+            prog_bar.empty()
+
+        multi_results = [cached_items[c] for c, _ in valid_tasks if c in cached_items]
 
         summary_rows = []
         equal_weight_series_list = []
