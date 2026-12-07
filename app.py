@@ -1,6 +1,7 @@
 import os
 import glob
 import hmac
+import time
 import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import streamlit as st
@@ -83,36 +84,57 @@ if not available_codes:
 code_labels = {c: SYMBOL_SPECS.get(c, (c, 10, 5000))[0] for c in available_codes}
 
 
+def _read_code_latest_date(code):
+    """读取单个品种历史 CSV 的最大交易日期"""
+    fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
+    if not os.path.exists(fp):
+        return None
+    try:
+        tail_df = pd.read_csv(fp, usecols=["date"]).tail(200)
+        if not tail_df.empty:
+            d_max = pd.to_datetime(tail_df["date"], errors="coerce").max()
+            if pd.notna(d_max):
+                return d_max.date()
+    except Exception:
+        try:
+            full_d = pd.to_datetime(pd.read_csv(fp, usecols=["date"])["date"], errors="coerce").max()
+            if pd.notna(full_d):
+                return full_d.date()
+        except Exception:
+            pass
+    return None
+
+
+def _format_eta(remaining_sec):
+    """将剩余秒数格式化为易读中文"""
+    if remaining_sec <= 1:
+        return "不到 1 秒"
+    sec_int = int(round(remaining_sec))
+    if sec_int < 60:
+        return f"约 {sec_int} 秒"
+    mins, secs = divmod(sec_int, 60)
+    if mins < 60:
+        return f"约 {mins} 分 {secs:02d} 秒"
+    hours, mins = divmod(mins, 60)
+    return f"约 {hours} 小时 {mins:02d} 分"
+
+
 @st.cache_data(show_spinner=False)
 def get_data_freshness_status(codes_tuple, mtimes_tuple):
     """快速读取各品种历史文件尾部日期，统计最新交易日与距今天数"""
     latest_dates_per_code = {}
     for code, _ in zip(codes_tuple, mtimes_tuple):
-        fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
-        if not os.path.exists(fp):
-            continue
-        try:
-            # 优先只读最后几行获取最大日期，极快
-            tail_df = pd.read_csv(fp, usecols=["date"]).tail(200)
-            if not tail_df.empty:
-                d_max = pd.to_datetime(tail_df["date"], errors="coerce").max()
-                if pd.notna(d_max):
-                    latest_dates_per_code[code] = d_max.date()
-        except Exception:
-            try:
-                full_d = pd.to_datetime(pd.read_csv(fp, usecols=["date"])["date"], errors="coerce").max()
-                if pd.notna(full_d):
-                    latest_dates_per_code[code] = full_d.date()
-            except Exception:
-                pass
+        d_val = _read_code_latest_date(code)
+        if d_val is not None:
+            latest_dates_per_code[code] = d_val
 
     if not latest_dates_per_code:
-        return None, 0, 0
+        return None, 0, 0, {}
 
     market_latest_date = max(latest_dates_per_code.values())
     lag_days = max(0, (datetime.date.today() - market_latest_date).days)
     behind_count = sum(1 for d in latest_dates_per_code.values() if d < market_latest_date)
-    return market_latest_date, lag_days, behind_count
+    return market_latest_date, lag_days, behind_count, latest_dates_per_code
 
 
 # ================= 侧边栏：全局共享策略与资金参数 =================
@@ -151,7 +173,7 @@ with st.sidebar:
         for c in available_codes
         if os.path.exists(os.path.join(DATA_ROOT, f"futures_data_{c}", f"{c}_ALL_HISTORY.csv"))
     )
-    market_latest_date, lag_days, behind_count = get_data_freshness_status(tuple(available_codes), fresh_mtimes)
+    market_latest_date, lag_days, behind_count, dates_map = get_data_freshness_status(tuple(available_codes), fresh_mtimes)
 
     if market_latest_date is not None:
         behind_note = f"，另有 {behind_count} 个品种滞后" if behind_count > 0 else "（全品种对齐）"
@@ -164,21 +186,61 @@ with st.sidebar:
     else:
         st.info("ℹ️ 暂无法识别本地行情最新日期")
 
-    if st.button("🔄 一键刷新全市场所有品种数据", width="stretch"):
-        progress_bar = st.progress(0, text="正在准备全市场品种队列...")
+    skip_up_to_date = st.checkbox("⏭️ 跳过已对齐最新日的品种", value=True)
+    force_all_refresh = st.checkbox("🔁 强制全量重刷所有品种（忽略已有日期）", value=False)
 
-        def on_batch_progress(done, total, sym, cn_name):
-            pct = int(done / total * 100) if total > 0 else 0
-            if done < total:
-                progress_bar.progress(pct, text=f"进度: {done}/{total} | 正在刷新 {sym} ({cn_name})...")
-            else:
-                progress_bar.progress(100, text=f"✅ 全部完成: {total}/{total} 个品种已更新！")
+    if st.button("🔄 一键刷新行情数据", width="stretch"):
+        target_today = datetime.date.today()
+        ref_date = market_latest_date if (skip_up_to_date and not force_all_refresh and market_latest_date is not None) else None
 
-        update_all(None, progress_callback=on_batch_progress)
-        st.cache_data.clear()
-        st.session_state.pop("multi_summary_store", None)
-        st.success("全市场最新数据刷新完成！")
-        st.rerun()
+        if force_all_refresh or not skip_up_to_date or ref_date is None:
+            codes_to_update = list(available_codes)
+            skipped_count = 0
+        else:
+            codes_to_update = []
+            skipped_count = 0
+            for c in available_codes:
+                c_date = dates_map.get(c)
+                # 若该品种已达到全市场最新交易日，或已包含今天日期，则跳过
+                if c_date is not None and (c_date >= ref_date or c_date >= target_today):
+                    skipped_count += 1
+                else:
+                    codes_to_update.append(c)
+
+        if not codes_to_update:
+            st.info(f"✅ 所有 {len(available_codes)} 个品种均已对齐最新日期（`{market_latest_date}`），无需重复刷新！如需重刷请勾选「强制全量重刷」。")
+        else:
+            progress_bar = st.progress(0, text=f"正在准备更新 {len(codes_to_update)} 个品种（已跳过 {skipped_count} 个）...")
+            start_ts = time.monotonic()
+            total_u = len(codes_to_update)
+
+            def on_batch_progress(done, total, sym, cn_name):
+                actual_total = total if total > 0 else total_u
+                pct = min(100, int(done / actual_total * 100)) if actual_total > 0 else 100
+                elapsed = time.monotonic() - start_ts
+
+                if done <= 0 or done >= actual_total:
+                    eta_str = "即将完成" if done >= actual_total else "正在估算剩余时间..."
+                else:
+                    avg_sec = elapsed / done
+                    eta_str = _format_eta(avg_sec * (actual_total - done))
+
+                if done < actual_total:
+                    progress_bar.progress(
+                        pct,
+                        text=f"进度: {done}/{actual_total}（跳过 {skipped_count}）| 当前: {sym} ({cn_name}) | 预计剩余: {eta_str}"
+                    )
+                else:
+                    progress_bar.progress(
+                        100,
+                        text=f"✅ 更新完成: {actual_total}/{actual_total} 个品种（跳过 {skipped_count} 个，耗时 {_format_eta(elapsed)}）"
+                    )
+
+            update_all(codes_to_update, progress_callback=on_batch_progress)
+            st.cache_data.clear()
+            st.session_state.pop("multi_summary_store", None)
+            st.success(f"增量刷新完成！本次更新 {len(codes_to_update)} 个品种，跳过 {skipped_count} 个已最新品种。")
+            st.rerun()
 
     if os.path.exists("./zhongjin"):
         if st.button("📂 扫描并转换 zhongjin/ 新导出文件", width="stretch"):
@@ -553,6 +615,7 @@ with tab_multi:
         if missing_tasks:
             total_m = len(missing_tasks)
             done_m = 0
+            start_calc_ts = time.monotonic()
             prog_bar = st.progress(0, text=f"⏳ 正在准备计算 {total_m} 个品种...")
 
             def _run_one_symbol(task_item):
@@ -587,9 +650,15 @@ with tab_multi:
                     done_m += 1
                     cname = code_labels.get(c_code, c_code)
                     pct = int(done_m / total_m * 100) if total_m > 0 else 100
+                    elapsed_calc = time.monotonic() - start_calc_ts
+                    if done_m <= 0 or done_m >= total_m:
+                        eta_calc_str = "即将完成" if done_m >= total_m else "正在估算剩余时间..."
+                    else:
+                        eta_calc_str = _format_eta((elapsed_calc / done_m) * (total_m - done_m))
+
                     prog_bar.progress(
                         pct,
-                        text=f"⏳ 正在计算全市场品种: {done_m} / {total_m}（刚完成：{c_code} - {cname}）"
+                        text=f"⏳ 正在计算: {done_m} / {total_m}（刚完成：{c_code} - {cname}）| 预计剩余: {eta_calc_str}"
                     )
                     try:
                         _, rec = fut.result()
