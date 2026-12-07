@@ -198,10 +198,8 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
         return pd.DataFrame(), pd.DataFrame(), False
 
     use_hold = bool((df["hold"] > 0).any())
-    rank_col = "hold" if use_hold else "volume"
     min_near_val = 500 if use_hold else max(500, int(min_dom_hold * 0.1))
 
-    # 预先过滤掉无效行情行，避免每天重复 mask
     clean_df = df[(df["volume"] > 0) & (df["close"] > 0)]
     if clean_df.empty:
         return pd.DataFrame(), pd.DataFrame(), use_hold
@@ -209,7 +207,6 @@ def _core_backtest_engine(df, strategy_dir, threshold_pct, close_pct, roll_days,
     trading_days = sorted(df["date"].unique())
     roll_date_map = get_exact_roll_date_map(df, trading_days, roll_days)
 
-    # 全量价格表与挪仓日表预映射
     work_df = df[["date", "contract", "close", "expiry_date", "days_to_expiry", "volume", "hold"]].copy()
     work_df["roll_date"] = work_df["contract"].map(roll_date_map)
     all_groups = dict(tuple(work_df.groupby("date")))
@@ -358,6 +355,49 @@ def cached_single_backtest(code, file_mtime, start_d, end_d, strategy_dir, thres
     )
 
 
+@st.cache_data(show_spinner=False, max_entries=20)
+def cached_shared_multi_summary(tasks_tuple, multi_start_d, multi_end_d, strategy_dir, threshold_pct, close_pct, roll_days, margin_rate):
+    """跨会话共享的全市场汇总缓存：任一用户算过一次后，其他用户直接秒读"""
+    results = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future_to_code = {}
+        for code, mtime in tasks_tuple:
+            cname, mult_c, hold_c = SYMBOL_SPECS.get(code, (code, 10, 5000))
+            fut = pool.submit(
+                cached_single_backtest,
+                code, mtime, multi_start_d, multi_end_d,
+                strategy_dir, threshold_pct, close_pct, roll_days, mult_c, margin_rate, 1, hold_c
+            )
+            future_to_code[fut] = (code, cname)
+
+        for fut in as_completed(future_to_code):
+            code, cname = future_to_code[fut]
+            try:
+                t_df, d_df, u_hold = fut.result()
+                if d_df is not None and not d_df.empty:
+                    slim_d = d_df[["date", "cum_nominal_ret", "cum_margin_ret", "position"]].copy()
+                    final_nom = float(d_df["cum_nominal_ret"].iloc[-1])
+                    final_mar = float(d_df["cum_margin_ret"].iloc[-1])
+                    w_rate = float((t_df["单笔盈亏(元)"] > 0).mean() * 100) if not t_df.empty else 0.0
+                    h_ratio = float((d_df["position"] != "空仓").mean() * 100)
+                    results.append({
+                        "code": code,
+                        "cname": cname,
+                        "slim_d": slim_d,
+                        "start_str": d_df["date"].min().strftime("%Y-%m-%d"),
+                        "end_str": d_df["date"].max().strftime("%Y-%m-%d"),
+                        "final_nom": final_nom,
+                        "final_mar": final_mar,
+                        "trade_count": int(len(t_df)),
+                        "win_rate": w_rate,
+                        "hold_ratio": h_ratio,
+                        "use_hold": bool(u_hold)
+                    })
+            except Exception:
+                pass
+    return results
+
+
 # ================= 双标签页主界面 =================
 tab_single, tab_multi = st.tabs(["📊 单品种深度回测", "🌐 全市场多品种汇总对比（同图无杠杆累计收益率）"])
 
@@ -417,7 +457,7 @@ with tab_single:
     )
     load_status_box.empty()
 
-    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约 · 已启用极速内核 + 缓存）")
+    st.caption(f"📊 当前品种 **{default_name}** 本地数据库覆盖区间：`{min_d}` 至 `{max_d}`（共 `{raw_df['contract'].nunique()}` 个独立合约 · 已启用共享缓存）")
 
     m1, m2, m3, m4, m5 = st.columns(5)
     win_rate = (trades_df["单笔盈亏(元)"] > 0).mean() * 100 if not trades_df.empty else 0.0
@@ -453,7 +493,7 @@ with tab_single:
         st.info("当前参数组合下未触发任何交易，可尝试调低左侧「开仓年化升贴水阈值」。")
 
 # -------------------------------------------------------------------------
-# TAB 2: 全市场多品种汇总对比（同图无杠杆累计总市值收益率 + 实时进度条）
+# TAB 2: 全市场多品种汇总对比（同图无杠杆累计总市值收益率）
 # -------------------------------------------------------------------------
 with tab_multi:
     st.markdown(
@@ -465,7 +505,7 @@ with tab_multi:
     with mc1:
         multi_start_d = st.date_input(
             "📅 汇总图表起始时间",
-            value=datetime.date(2015, 1, 1),
+            value=datetime.date(2020, 1, 1),
             min_value=datetime.date(1994, 1, 1),
             max_value=datetime.date.today(),
             key="multi_start"
@@ -491,97 +531,69 @@ with tab_multi:
                 format_func=lambda x: f"{x} - {code_labels[x]}"
             )
 
+    plot_top_n = st.selectbox(
+        "📈 图表展示线条数量（加快浏览器渲染，下方排行榜仍统计全部选中品种）",
+        options=[15, 30, 999],
+        index=0,
+        format_func=lambda x: "显示收益排名前 15 个品种 + 等权平均线（推荐，最快）" if x == 15 else ("显示前 30 个品种 + 等权平均线" if x == 30 else "显示全部已选品种（线条较多，渲染较慢）")
+    )
+
     if not chosen_multi_codes:
         st.warning("请至少选择一个商品品种进行汇总对比。")
     else:
-        valid_tasks = []
-        for code in chosen_multi_codes:
-            fp = os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")
-            if os.path.exists(fp):
-                valid_tasks.append((code, os.path.getmtime(fp)))
-
-        cache_sig = (
-            tuple(valid_tasks), multi_start_d, multi_end_d,
-            strategy_dir, threshold_pct, close_pct, roll_days, margin_rate
+        valid_tasks = tuple(
+            (code, os.path.getmtime(os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv")))
+            for code in chosen_multi_codes
+            if os.path.exists(os.path.join(DATA_ROOT, f"futures_data_{code}", f"{code}_ALL_HISTORY.csv"))
         )
 
-        if st.session_state.get("multi_cache_sig") == cache_sig and "multi_cache_res" in st.session_state:
-            multi_results = st.session_state["multi_cache_res"]
-        else:
-            total_t = len(valid_tasks)
-            multi_prog = st.progress(0, text=f"⏳ 正在加载并计算全市场品种: 0 / {total_t}...")
+        with st.spinner(f"正在计算或读取 {len(valid_tasks)} 个品种的跨期汇总缓存..."):
+            multi_results = cached_shared_multi_summary(
+                valid_tasks, multi_start_d, multi_end_d,
+                strategy_dir, threshold_pct, close_pct, roll_days, margin_rate
+            )
 
-            def _compute_single_for_multi(item):
-                code, mtime = item
-                df_c = load_symbol_data(code, mtime)
-                sub_df = df_c[(df_c["date"].dt.date >= multi_start_d) & (df_c["date"].dt.date <= multi_end_d)]
-                if sub_df.empty:
-                    return (code, None)
-                cname, mult_c, hold_c = SYMBOL_SPECS.get(code, (code, 10, 5000))
-                t_df, d_df, u_hold = cached_single_backtest(
-                    code, mtime, multi_start_d, multi_end_d,
-                    strategy_dir, threshold_pct, close_pct, roll_days, mult_c, margin_rate, 1, hold_c
-                )
-                if d_df.empty:
-                    return (code, None)
-                return (code, (code, cname, t_df, d_df, u_hold))
-
-            raw_results_map = {}
-            done_t = 0
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                future_to_code = {pool.submit(_compute_single_for_multi, task): task[0] for task in valid_tasks}
-                for fut in as_completed(future_to_code):
-                    code = future_to_code[fut]
-                    done_t += 1
-                    cname = code_labels.get(code, code)
-                    pct = int(done_t / total_t * 100) if total_t > 0 else 100
-                    multi_prog.progress(pct, text=f"⏳ 正在加载并计算全市场品种: {done_t} / {total_t} ({code} - {cname})...")
-                    try:
-                        _, res_item = fut.result()
-                        if res_item is not None:
-                            raw_results_map[code] = res_item
-                    except Exception:
-                        pass
-
-            multi_prog.empty()
-            multi_results = [raw_results_map[c] for c, _ in valid_tasks if c in raw_results_map]
-            st.session_state["multi_cache_sig"] = cache_sig
-            st.session_state["multi_cache_res"] = multi_results
-
-        fig_multi = go.Figure()
         summary_rows = []
         equal_weight_series_list = []
+        item_by_code = {}
 
-        for code, cname, t_df, d_df, u_hold in multi_results:
-            fig_multi.add_trace(go.Scatter(
-                x=d_df["date"],
-                y=d_df["cum_nominal_ret"],
-                mode="lines",
-                name=f"{cname}",
-                line=dict(width=1.4),
-                opacity=0.82
-            ))
-
-            s_ret = d_df.set_index("date")["cum_nominal_ret"].rename(code)
+        for item in multi_results:
+            code = item["code"]
+            item_by_code[code] = item
+            s_ret = item["slim_d"].set_index("date")["cum_nominal_ret"].rename(code)
             equal_weight_series_list.append(s_ret)
-
-            final_nom_ret = float(d_df["cum_nominal_ret"].iloc[-1])
-            final_mar_ret = float(d_df["cum_margin_ret"].iloc[-1])
-            w_rate = (t_df["单笔盈亏(元)"] > 0).mean() * 100 if not t_df.empty else 0.0
-            h_ratio = (d_df["position"] != "空仓").mean() * 100
 
             summary_rows.append({
                 "品种代码": code,
-                "品种名称": cname,
-                "区间起始日": d_df["date"].min().strftime("%Y-%m-%d"),
-                "区间结束日": d_df["date"].max().strftime("%Y-%m-%d"),
-                "无杠杆累计总市值收益率(%)": round(final_nom_ret, 2),
-                f"保证金累计收益率({margin_rate*100:.0f}%)": round(final_mar_ret, 2),
-                "交易笔数": len(t_df),
-                "胜率(%)": round(w_rate, 1),
-                "资金占用率(%)": round(h_ratio, 1),
-                "主力判定": "持仓量" if u_hold else "成交量"
+                "品种名称": item["cname"],
+                "区间起始日": item["start_str"],
+                "区间结束日": item["end_str"],
+                "无杠杆累计总市值收益率(%)": round(item["final_nom"], 2),
+                f"保证金累计收益率({margin_rate*100:.0f}%)": round(item["final_mar"], 2),
+                "交易笔数": item["trade_count"],
+                "胜率(%)": round(item["win_rate"], 1),
+                "资金占用率(%)": round(item["hold_ratio"], 1),
+                "主力判定": "持仓量" if item["use_hold"] else "成交量"
             })
+
+        summary_df = pd.DataFrame(summary_rows)
+        if not summary_df.empty:
+            summary_df = summary_df.sort_values("无杠杆累计总市值收益率(%)", ascending=False).reset_index(drop=True)
+            summary_df.index += 1
+
+        fig_multi = go.Figure()
+        if not summary_df.empty:
+            codes_to_plot = summary_df["品种代码"].head(plot_top_n).tolist()
+            for code in codes_to_plot:
+                it = item_by_code[code]
+                fig_multi.add_trace(go.Scatter(
+                    x=it["slim_d"]["date"],
+                    y=it["slim_d"]["cum_nominal_ret"],
+                    mode="lines",
+                    name=f"{it['cname']}",
+                    line=dict(width=1.4),
+                    opacity=0.82
+                ))
 
         if equal_weight_series_list:
             combined_df = pd.concat(equal_weight_series_list, axis=1).ffill().fillna(0.0)
@@ -597,20 +609,17 @@ with tab_multi:
         fig_multi.add_hline(y=0, line_dash="dash", line_color="gray", line_width=1)
         dir_txt = "贴水做多" if strategy_dir == "discount_long" else "升水做空"
         fig_multi.update_layout(
-            title=f"全市场 {len(summary_rows)} 个品种无杠杆累计总市值收益率对比 ({multi_start_d} 至 {multi_end_d} | {dir_txt} | 开仓阈值 {threshold_pct*100:.0f}% | 平仓 {close_pct*100:.1f}% | 挪仓倒数第{roll_days}日)",
+            title=f"全市场 {len(summary_df)} 个品种无杠杆累计总市值收益率对比 ({multi_start_d} 至 {multi_end_d} | {dir_txt} | 开仓阈值 {threshold_pct*100:.0f}% | 平仓 {close_pct*100:.1f}% | 挪仓倒数第{roll_days}日)",
             xaxis_title="交易日期",
             yaxis_title="无杠杆累计总市值收益率 (%)",
-            height=680,
+            height=650,
             hovermode="x",
             legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.01),
             margin=dict(l=20, r=180, t=50, b=20)
         )
         st.plotly_chart(fig_multi, width="stretch")
 
-        if summary_rows:
-            summary_df = pd.DataFrame(summary_rows).sort_values("无杠杆累计总市值收益率(%)", ascending=False).reset_index(drop=True)
-            summary_df.index += 1
-
+        if not summary_df.empty:
             st.subheader("🏆 全品种区间无杠杆收益率横向排行榜")
             s1, s2, s3, s4 = st.columns(4)
             s1.metric("参与统计品种数", f"{len(summary_df)} 个")
