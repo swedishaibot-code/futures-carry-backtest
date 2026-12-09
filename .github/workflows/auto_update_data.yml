@@ -1,0 +1,65 @@
+name: Auto Update Futures Data & Push to GitHub
+
+on:
+  schedule:
+    # 每天 UTC 10:00 运行（约北京时间 18:00，A股/国内商品日盘已收盘）
+    - cron: "0 10 * * 1-5"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  update-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run incremental update & export snapshot
+        run: |
+          python -c "from update_latest import update_all; update_all(None)"
+          # 如果你想把最新状态单独存一份快照文件（不覆盖原有目录或方便单独追踪）：
+          python - << 'EOF'
+          import os, glob, datetime, pandas as pd
+          from step2_backtest import DATA_ROOT
+          snap_dir = os.path.join(DATA_ROOT, "snapshots")
+          os.makedirs(snap_dir, exist_ok=True)
+          rows = []
+          for fp in sorted(glob.glob(os.path.join(DATA_ROOT, "futures_data_*", "*_ALL_HISTORY.csv"))):
+              code = os.path.basename(fp).replace("_ALL_HISTORY.csv", "").upper()
+              df = pd.read_csv(fp, usecols=["date", "contract", "close"])
+              if not df.empty:
+                  latest_d = pd.to_datetime(df["date"], errors="coerce").max()
+                  rows.append({
+                      "code": code,
+                      "latest_date": latest_d.strftime("%Y-%m-%d") if pd.notna(latest_d) else "",
+                      "rows_count": len(df),
+                      "updated_at_utc": datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+                  })
+          pd.DataFrame(rows).to_csv(os.path.join(snap_dir, "latest_market_status.csv"), index=False, encoding="utf-8-sig")
+          EOF
+
+      - name: Commit and push changes if any
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --staged --quiet; then
+            echo "No data changes to commit."
+          else
+            git commit -m "chore: automated daily futures data update [skip ci]"
+            git push
+          fi
