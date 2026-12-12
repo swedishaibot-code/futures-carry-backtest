@@ -16,52 +16,135 @@ from update_latest import update_all
 CACHE_DIR = os.path.join(DATA_ROOT, ".cache_parquet")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
+# 永久有效账号名单（包含你自己的账号 xuan，以及原有老客户账号；如需增删永久账号，可直接在 Secrets 的 [lifetime_users] 配置）
+DEFAULT_LIFETIME_USERS = {
+    "xuan",
+}
+
 st.set_page_config(
-    page_title="商品期货跨期升贴水回测系统 | Nordic Capital Notes",
+    page_title="商品合约结构历史回测工作台 | Nordic Capital Notes",
     page_icon="📈",
     layout="wide"
 )
 
 
-# ================= 账号密码鉴权拦截模块 =================
-def get_valid_users():
-    """优先从 Streamlit Secrets 读取账号字典，未配置时使用本地默认账号"""
+# ================= 账号密码与按月订阅鉴权模块 =================
+def _parse_expire_date(raw_val):
+    """将到期日字符串（YYYY-MM-DD）解析为 date 对象；空值或 'forever'/'permanent' 视为永久"""
+    if raw_val is None:
+        return None
+    s = str(raw_val).strip()
+    if not s or s.lower() in {"forever", "permanent", "lifetime", "none", "null"}:
+        return None
+    try:
+        return datetime.date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def get_auth_config():
+    """
+    仅从 Streamlit Secrets 读取账号密码、订阅到期日与永久白名单：
+    - [users]：username = "password"
+    - [subscriptions]：username = "YYYY-MM-DD"（有到期日按月/按期控制；未写或永久名单内则永久有效）
+    - [lifetime_users]：username = true（可选，额外补充永久有效账号）
+    """
+    users_map = {}
+    subs_map = {}
+    lifetime_set = set(DEFAULT_LIFETIME_USERS)
+
     try:
         if "users" in st.secrets:
-            return dict(st.secrets["users"])
+            users_map = {str(k).strip(): str(v) for k, v in dict(st.secrets["users"]).items()}
+        if "subscriptions" in st.secrets:
+            subs_map = {str(k).strip(): str(v).strip() for k, v in dict(st.secrets["subscriptions"]).items()}
+        if "lifetime_users" in st.secrets:
+            for k, v in dict(st.secrets["lifetime_users"]).items():
+                uname = str(k).strip()
+                if bool(v):
+                    lifetime_set.add(uname)
+                else:
+                    lifetime_set.discard(uname)
     except Exception:
         pass
-    return {
-        "admin": "ncn2026!",
-        "vip": "qihuo888"
-    }
+
+    return users_map, subs_map, lifetime_set
+
+
+def evaluate_user_access(username, users_db, subs_db, lifetime_set, today):
+    """
+    返回 (is_valid, status_msg, expire_date)
+    - expire_date 为 None 表示永久有效
+    """
+    if username not in users_db:
+        return False, "账号不存在或未授权。", None
+
+    if username in lifetime_set:
+        return True, "永久有效", None
+
+    raw_exp = subs_db.get(username, "")
+    exp_date = _parse_expire_date(raw_exp)
+    if exp_date is None:
+        # 未设置具体到期日的既有账号，视为永久有效（兼容原有老客户）
+        return True, "永久有效", None
+
+    if today > exp_date:
+        return False, f"您的订阅已于 {exp_date} 到期，如需继续使用请联系客服续费。", exp_date
+
+    rem_days = (exp_date - today).days
+    return True, f"有效期至 {exp_date}（剩 {rem_days} 天）", exp_date
 
 
 def check_authentication():
-    """渲染登录门禁页；验证通过返回 True，否则阻断后续页面渲染"""
+    """渲染登录门禁页；校验独立账号密码与订阅有效期"""
+    users_db, subs_db, lifetime_set = get_auth_config()
+    today = datetime.date.today()
+
     if st.session_state.get("authenticated", False):
-        return True
+        curr_user = st.session_state.get("current_user", "")
+        ok, msg, exp_date = evaluate_user_access(curr_user, users_db, subs_db, lifetime_set, today)
+        if not ok:
+            st.session_state["authenticated"] = False
+            st.session_state.pop("current_user", None)
+            st.session_state.pop("current_access_label", None)
+            st.session_state.pop("current_expire_date", None)
+            st.session_state["auth_error"] = msg
+        else:
+            st.session_state["current_access_label"] = msg
+            st.session_state["current_expire_date"] = exp_date
+            return True
 
     st.markdown("<br>", unsafe_allow_html=True)
     _, center_col, _ = st.columns([1, 1.3, 1])
 
     with center_col:
-        st.markdown("## 🔐 商品期货跨期升贴水策略回测系统")
-        st.caption("内部投研与客户专用工作台 · 请输入授权账号与密码访问")
+        st.markdown("## 🔐 商品合约结构历史回测工作台")
+        st.caption("授权账号专用访问入口 · 请输入您的独立账号与密码")
+
+        auth_err = st.session_state.pop("auth_error", None)
+        if auth_err:
+            st.warning(f"⏳ {auth_err}")
 
         with st.form("login_form", clear_on_submit=False):
-            username = st.text_input("用户名", placeholder="请输入授权用户名").strip()
-            password = st.text_input("密码", type="password", placeholder="请输入访问密码")
+            username = st.text_input("授权账号", placeholder="请输入分配的独立账号").strip()
+            password = st.text_input("访问密码", type="password", placeholder="请输入访问密码")
             submitted = st.form_submit_button("登 录 系 统", width="stretch", type="primary")
 
             if submitted:
-                users_db = get_valid_users()
-                if username in users_db and hmac.compare_digest(str(password), str(users_db[username])):
-                    st.session_state["authenticated"] = True
-                    st.session_state["current_user"] = username
-                    st.rerun()
+                if not users_db:
+                    st.error("❌ 系统尚未配置有效账号，请联系管理员。")
+                elif username in users_db and hmac.compare_digest(str(password), str(users_db[username])):
+                    ok, msg, exp_date = evaluate_user_access(username, users_db, subs_db, lifetime_set, today)
+                    if ok:
+                        st.session_state["authenticated"] = True
+                        st.session_state["current_user"] = username
+                        st.session_state["current_access_label"] = msg
+                        st.session_state["current_expire_date"] = exp_date
+                        st.rerun()
+                    else:
+                        st.error(f"❌ {msg}")
                 else:
-                    st.error("❌ 用户名或密码错误，请核对后重试（如需开通访问权限请联系作者）。")
+                    st.error("❌ 账号或密码错误，请核对后重试。")
 
     return False
 
@@ -71,7 +154,7 @@ if not check_authentication():
 
 
 # ================= 顶部标题 =================
-st.title("📈 商品期货跨期升贴水（期限结构）策略回测工作台")
+st.title("📈 商品合约结构历史回测工作台")
 
 # ================= 扫描本地可用品种 =================
 local_files = sorted(glob.glob(os.path.join(DATA_ROOT, "futures_data_*", "*_ALL_HISTORY.csv")))
@@ -139,11 +222,16 @@ def get_data_freshness_status(codes_tuple, mtimes_tuple):
 
 # ================= 侧边栏：全局共享策略与资金参数 =================
 with st.sidebar:
-    user_col1, user_col2 = st.columns([2, 1])
+    user_col1, user_col2 = st.columns([2.2, 1])
     user_col1.markdown(f"👤 当前用户：**`{st.session_state.get('current_user', 'VIP')}`**")
+    access_label = st.session_state.get("current_access_label", "")
+    if access_label:
+        user_col1.caption(access_label)
     if user_col2.button("退出", width="stretch"):
         st.session_state["authenticated"] = False
         st.session_state.pop("current_user", None)
+        st.session_state.pop("current_access_label", None)
+        st.session_state.pop("current_expire_date", None)
         st.rerun()
 
     st.divider()
@@ -201,7 +289,6 @@ with st.sidebar:
             skipped_count = 0
             for c in available_codes:
                 c_date = dates_map.get(c)
-                # 若该品种已达到全市场最新交易日，或已包含今天日期，则跳过
                 if c_date is not None and (c_date >= ref_date or c_date >= target_today):
                     skipped_count += 1
                 else:
